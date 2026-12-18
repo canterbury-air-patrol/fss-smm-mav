@@ -117,8 +117,9 @@ template <typename Target> class CommandAckGroup
         /* Redundant delivery still awaiting the outcome: nothing to do now, the
          * copy was queued and will be acked when resolve() runs. */
         pending,
-        /* A genuinely older, different command from a slower server: do NOT
-         * actuate; ack it as superseded so it is not left without an ack. */
+        /* A different command that is older than the one in effect, or carries
+         * the same timestamp and arrived later: do NOT actuate; ack it as
+         * superseded so it is not left without an ack. */
         stale_superseded,
     };
 
@@ -132,9 +133,9 @@ template <typename Target> class CommandAckGroup
 
     /* `t_tolerance_ms` is the window within which two timestamps count as the same
      * logical command (repeat deliveries of the same command/payload from
-     * redundant servers). It does NOT bound staleness rejection: a different,
-     * older command is always superseded regardless of how far outside this window
-     * it falls. */
+     * redundant servers). It does NOT bound staleness rejection: a different
+     * command that is older, or no newer, is always superseded regardless of how
+     * far outside this window it falls. */
     explicit CommandAckGroup (uint64_t t_tolerance_ms) : tolerance_ms (t_tolerance_ms) {}
 
     /* `t_command` is an opaque command-identity value (the caller's enum), matched
@@ -203,10 +204,29 @@ template <typename Target> class CommandAckGroup
             return result;
         }
 
-        if (this->active && !same_logical_command && !deliberate_retry && t_timestamp < this->timestamp)
+        if (this->active && !same_logical_command && !deliberate_retry && t_timestamp <= this->timestamp)
         {
             /* Older, different command (different type or different payload): the
-             * newer one is already in effect. This is deliberately NOT bounded by
+             * newer one is already in effect.
+             *
+             * An EQUAL timestamp is treated the same way, so the first arrival
+             * wins and the later one is superseded. Two servers that disagree on
+             * the current command at the same timestamp (split brain) each
+             * redeliver theirs -- on every reconnect, and periodically from a
+             * server that predates terminal-ack tracking. If an equal timestamp
+             * counted as new, each redelivery would actuate and the aircraft
+             * would cycle between the two modes. A deliberate retry from one
+             * server is still actuated (above): that server only ever
+             * redelivers its own latest row, so it cannot cycle.
+             *
+             * The cost: timestamps reach us at millisecond resolution, so from a
+             * peer that does not report server_command_id, a second operator
+             * command (or re-targeted goto) issued within the same millisecond
+             * as the one in effect is superseded rather than actuated. That
+             * needs two commands inside one millisecond, and the operator sees
+             * it acked superseded rather than silently lost.
+             *
+             * This is deliberately NOT bounded by
              * `tolerance_ms`: that window exists only to recognise repeat
              * deliveries of the SAME logical command across redundant servers,
              * not to cap how stale a *different* one has to be before it stops
