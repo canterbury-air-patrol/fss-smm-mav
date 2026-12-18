@@ -196,8 +196,9 @@ fss_client_ssl::handleCommandFrom (
             }
             return;
         case CommandAckGroup<pending_command_ack>::Disposition::stale_superseded:
-            /* A genuinely older, different command from a slower server: the newer
-             * command is already in effect, so do NOT actuate this one. Ack it as
+            /* A different command no newer than the one in effect (older, or the
+             * same timestamp but arriving later, e.g. from a server that disagrees):
+             * the command in effect stands, so do NOT actuate this one. Ack it as
              * superseded with the dedicated newer-command reason (a later operator
              * command replaced it — distinct from the autonomous safety latches)
              * rather than returning silently and leaving a false 'no ack'. */

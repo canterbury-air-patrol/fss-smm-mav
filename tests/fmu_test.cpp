@@ -1652,14 +1652,15 @@ TEST_CASE ("a different older command is never actuated as new no matter how far
         REQUIRE (stale.disposition == CommandAckGroup<int>::Disposition::stale_superseded);
     }
 
-    /* Equal timestamp, different command: not "older", so it is a genuinely new
-     * command and must actuate rather than being mistaken for stale. */
+    /* Equal timestamp, different command: the first arrival is in effect, so
+     * the later one is superseded rather than actuated (see the split-brain
+     * test below for why). */
     {
         CommandAckGroup<int> group{ group_tolerance_ms };
         auto current = group.onDelivery (cmd_hold, 100000, 1);
         REQUIRE (current.disposition == CommandAckGroup<int>::Disposition::actuate);
         auto simultaneous = group.onDelivery (cmd_rtl, 100000, 2);
-        REQUIRE (simultaneous.disposition == CommandAckGroup<int>::Disposition::actuate);
+        REQUIRE (simultaneous.disposition == CommandAckGroup<int>::Disposition::stale_superseded);
     }
 
     /* Newer, different command, far outside the window: also a genuinely new
@@ -1672,6 +1673,89 @@ TEST_CASE ("a different older command is never actuated as new no matter how far
         auto later = group.onDelivery (cmd_rtl, 100000 + five_hours_ms, 2);
         REQUIRE (later.disposition == CommandAckGroup<int>::Disposition::actuate);
     }
+}
+
+TEST_CASE ("two servers disagreeing at the same timestamp do not cycle the aircraft between modes",
+           "[command_ack][group][TC-MAV-006][TC-MAV-017][TC-SRV-006]")
+{
+    CommandAckGroup<int> group{ group_tolerance_ms };
+    constexpr int cmd_hold = 5;
+    constexpr int cmd_rtl = 1;
+    const std::string server_a{ "server-a.example:8081" };
+    const std::string server_b{ "server-b.example:8081" };
+
+    /* Server A's HOLD arrives first and is actuated. */
+    auto hold = group.onDelivery (cmd_hold, 100000, 1, {}, /*server_command_id=*/10, server_a);
+    REQUIRE (hold.disposition == CommandAckGroup<int>::Disposition::actuate);
+    group.resolve (hold.epoch, actioned ());
+
+    /* Each server keeps redelivering its own current command. Server B's RTL
+     * carries the same timestamp; it must never actuate, and server A's
+     * redeliveries stay duplicates of the HOLD in effect. */
+    for (int round = 0; round < 3; round++)
+    {
+        auto rtl = group.onDelivery (cmd_rtl, 100000, 2, {}, /*server_command_id=*/20, server_b);
+        REQUIRE (rtl.disposition == CommandAckGroup<int>::Disposition::stale_superseded);
+        auto hold_again = group.onDelivery (cmd_hold, 100000, 3, {}, /*server_command_id=*/10, server_a);
+        REQUIRE (hold_again.disposition == CommandAckGroup<int>::Disposition::already_resolved);
+    }
+
+    /* A genuinely newer command still takes over. */
+    auto later = group.onDelivery (cmd_rtl, 100001, 4, {}, /*server_command_id=*/21, server_b);
+    REQUIRE (later.disposition == CommandAckGroup<int>::Disposition::actuate);
+}
+
+TEST_CASE ("a re-targeted goto at the same timestamp from a legacy peer is superseded",
+           "[command_ack][group][TC-MAV-006]")
+{
+    CommandAckGroup<int> group{ group_tolerance_ms };
+    constexpr int cmd_goto = 3;
+
+    auto first = group.onDelivery (cmd_goto, 100000, 1, CommandPayload::forPosition (-43.5, 172.6));
+    REQUIRE (first.disposition == CommandAckGroup<int>::Disposition::actuate);
+
+    /* A different target is a different logical command; with no
+     * server_command_id there is no ordering beyond the timestamp, so at an
+     * equal timestamp the goto already in effect stands. */
+    auto retarget = group.onDelivery (cmd_goto, 100000, 2, CommandPayload::forPosition (-43.6, 172.7));
+    REQUIRE (retarget.disposition == CommandAckGroup<int>::Disposition::stale_superseded);
+}
+
+TEST_CASE ("a newer row at the same timestamp from a server that only joined the group is actuated",
+           "[command_ack][group][TC-MAV-006]")
+{
+    CommandAckGroup<int> group{ group_tolerance_ms };
+    constexpr int cmd_hold = 5;
+    constexpr int cmd_rtl = 1;
+    const std::string server_a{ "server-a.example:8081" };
+    const std::string server_b{ "server-b.example:8081" };
+
+    auto hold = group.onDelivery (cmd_hold, 100000, 1, {}, /*server_command_id=*/10, server_a);
+    REQUIRE (hold.disposition == CommandAckGroup<int>::Disposition::actuate);
+    /* Server B's copy of the same HOLD joins the group as a duplicate. */
+    auto hold_b = group.onDelivery (cmd_hold, 100000, 2, {}, /*server_command_id=*/30, server_b);
+    REQUIRE (hold_b.disposition == CommandAckGroup<int>::Disposition::pending);
+
+    /* Server B then reports a fresh row: its own ordering says it is newer. */
+    auto rtl = group.onDelivery (cmd_rtl, 100000, 3, {}, /*server_command_id=*/31, server_b);
+    REQUIRE (rtl.disposition == CommandAckGroup<int>::Disposition::actuate);
+}
+
+TEST_CASE ("one server's newer row at the same timestamp is still actuated", "[command_ack][group][TC-MAV-006]")
+{
+    CommandAckGroup<int> group{ group_tolerance_ms };
+    constexpr int cmd_hold = 5;
+    constexpr int cmd_rtl = 1;
+    const std::string server_a{ "server-a.example:8081" };
+
+    auto hold = group.onDelivery (cmd_hold, 100000, 1, {}, /*server_command_id=*/10, server_a);
+    REQUIRE (hold.disposition == CommandAckGroup<int>::Disposition::actuate);
+
+    /* The same server reports a fresh command row: within one connection the
+     * server's own ordering says it is newer, whatever its timestamp, and that
+     * server only ever redelivers its latest row, so this cannot cycle. */
+    auto rtl = group.onDelivery (cmd_rtl, 100000, 2, {}, /*server_command_id=*/11, server_a);
+    REQUIRE (rtl.disposition == CommandAckGroup<int>::Disposition::actuate);
 }
 
 TEST_CASE ("a new command supersedes an unresolved group and its copies are handed back",
