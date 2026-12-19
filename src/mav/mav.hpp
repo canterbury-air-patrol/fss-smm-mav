@@ -52,6 +52,8 @@ class MAV : public IMAV
     void attemptReconnect ();
     auto setMode (flight_mode fm) -> bool override;
     auto disarm () -> bool override;
+    auto requestDisarm () -> std::optional<uint64_t> override;
+    void registerDisarmResultCB (notify_disarm_result_cb cb) override;
     auto terminate () -> bool override;
     void gotoPosition (Point to) override;
     auto setAltitude (uint32_t alt) -> bool override;

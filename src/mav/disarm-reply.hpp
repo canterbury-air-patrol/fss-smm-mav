@@ -1,0 +1,43 @@
+#pragma once
+
+#include <cstdint>
+#include <optional>
+
+#include <ardupilotmega/mavlink.h>
+
+#include "../fmu-core-types.hpp"
+
+/* What a COMMAND_ACK from the autopilot says about an outstanding operator
+ * DISARM, or nullopt when it says nothing about one.
+ *
+ * Only an ack for MAV_CMD_COMPONENT_ARM_DISARM counts, and only one addressed to
+ * this FMU or to nobody in particular: the FMU usually reaches the autopilot
+ * through MAVProxy, which forwards acks for other ground stations' commands too,
+ * and an ack for someone else's disarm must not settle ours. A target of 0 is
+ * accepted because MAVLink 1 acks carry no target at all and parse as 0, and
+ * ArduPilot before about 4.1 leaves it 0 too: against such firmware another
+ * ground station's ARM/DISARM ack, arriving while ours is outstanding, can
+ * settle it.
+ *
+ * MAV_RESULT_IN_PROGRESS is not an answer yet. Every other result except
+ * MAV_RESULT_ACCEPTED means the autopilot did not disarm -- for an unforced
+ * disarm in flight, ArduPilot answers MAV_RESULT_FAILED. To a disarm when
+ * already disarmed it answers MAV_RESULT_ACCEPTED. */
+inline auto
+disarm_reply_from_ack (uint16_t command, uint8_t result, uint8_t target_system, uint8_t own_sys_id)
+    -> std::optional<DisarmResult>
+{
+    if (command != MAV_CMD_COMPONENT_ARM_DISARM)
+    {
+        return std::nullopt;
+    }
+    if (target_system != 0 && target_system != own_sys_id)
+    {
+        return std::nullopt;
+    }
+    if (result == MAV_RESULT_IN_PROGRESS)
+    {
+        return std::nullopt;
+    }
+    return result == MAV_RESULT_ACCEPTED ? DisarmResult::accepted : DisarmResult::refused;
+}

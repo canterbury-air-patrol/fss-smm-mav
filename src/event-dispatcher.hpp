@@ -57,6 +57,11 @@ class EventDispatcher
     std::string asset_name;
     int lowbat_threshold;
     std::function<uint64_t ()> now_ms_fn{ current_timestamp_ms };
+    /* The ack of an operator DISARM waiting for the autopilot's answer (empty
+     * when none is). Held here rather than in the state machine, which knows
+     * nothing of acks: posted when the answer arrives, or posted superseded
+     * when a later FSS command replaces the DISARM first. Event-loop only. */
+    fss_command_ack_responder pending_disarm_ack{};
     /* Last-forwarded time per ICAO address, throttling ADS-B rebroadcast to at
      * most one per address per second (the CAP test plan's §4.1 requirement) so
      * a busy receiver near a real airport cannot flood ArduPilot with

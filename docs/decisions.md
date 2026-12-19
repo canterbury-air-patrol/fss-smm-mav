@@ -167,3 +167,18 @@ two stages deliberately install different packages for `smm-asset`
 published from one source at one version, which is what makes the two version
 strings comparable; if that ever stops being true this check is where it
 surfaces.
+
+## A DISARM superseded by a latch is dropped, not kept for later
+
+Every other FSS command blocked by a recoverable latch stays the command in
+effect, and is applied when the latch clears: an operator RTL during a
+comms-loss failsafe still applies once comms return. A DISARM does not. It is
+acked superseded and forgotten, so the asymmetry can look like an oversight.
+
+It is deliberate. A DISARM is a request to the autopilot whose outcome only the
+autopilot can report (ArduPilot refuses an unforced disarm when its own flight
+detection says it is flying), and the operator is told at once what became of
+it. Applying it later, when a latch happens to clear, would disarm, or try to,
+an aircraft whose operator was told the DISARM did not happen, with nothing
+waiting to hear the autopilot's answer. An operator who still wants it sends it
+again. Do not make DISARM a standing command like the others.

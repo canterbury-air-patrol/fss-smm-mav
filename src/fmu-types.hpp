@@ -22,6 +22,9 @@ using notify_mav_comms_cb = std::function<void (MavCommsStatus)>;
  * nothing: the only thing the event loop does with it is re-apply the state
  * machine's current state, which it already holds. */
 using notify_autopilot_restart_cb = std::function<void ()>;
+/* The autopilot answered (or failed to answer in time) the DISARM sent by
+ * IMAV::requestDisarm(); request_id is the id that call returned. */
+using notify_disarm_result_cb = std::function<void (uint64_t request_id, DisarmResult)>;
 
 using notify_position_cb = std::function<void (const PositionData &)>;
 using notify_battery_status_cb = std::function<void (const BatteryData &)>;

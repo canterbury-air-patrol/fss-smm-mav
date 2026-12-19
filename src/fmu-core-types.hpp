@@ -200,6 +200,17 @@ enum class MavCommsStatus
     failure,
 };
 
+/* The autopilot's answer to an operator DISARM. An unforced disarm is refused by
+ * ArduPilot in flight, so the FMU cannot know the outcome until the autopilot
+ * says: accepted or refused come from its COMMAND_ACK, no_reply from the reply
+ * deadline passing first. */
+enum class DisarmResult
+{
+    accepted,
+    refused,
+    no_reply,
+};
+
 /* Logging verbosity, ordered least- to most-verbose. A message logged at
  * level L is emitted only when L <= the configured level, so `error` shows
  * only errors, `warning` adds degraded-but-handled conditions, `info` adds

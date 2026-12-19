@@ -35,11 +35,19 @@ enum FMUState
  *                 command caused a transition or it was already there.
  *   - superseded: a higher-priority latch blocked the command
  *                 (terminate > low battery > comms failsafe); superseding_state
- *                 names that latch's state. */
+ *                 names that latch's state. Or, with newer_command set, a later
+ *                 FSS command replaced it before it resolved.
+ *   - rejected:   the autopilot refused the command (an unforced DISARM in
+ *                 flight), did not answer it in time, or it could not be sent.
+ *   - pending:    not resolved yet: the command was sent and the autopilot's
+ *                 answer decides the outcome (DISARM). Never acked as such; the
+ *                 event loop holds the ack until the answer arrives. */
 enum FSSCommandOutcome
 {
     fss_command_actioned,
     fss_command_superseded,
+    fss_command_rejected,
+    fss_command_pending,
 };
 
 struct FSSCommandResolution
@@ -53,4 +61,8 @@ struct FSSCommandResolution
      * opposed to confirming a state it was already in). Lets a caller treat a
      * benign no-op distinctly from a real transition if it needs to. */
     bool transitioned{ false };
+    /* Set only when outcome == fss_command_superseded because a later FSS
+     * command replaced this one while it was still pending, rather than a
+     * latch blocking it. */
+    bool newer_command{ false };
 };

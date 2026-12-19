@@ -338,9 +338,21 @@ class MavLoopbackServer
         sendMsg (msg);
     }
 
+    /* A COMMAND_ACK from the autopilot, addressed to the FMU unless the test
+     * names another target (another ground station behind MAVProxy). */
+    void
+    sendCommandAck (uint16_t command, uint8_t result, uint8_t target_system = fmu_sys_id, uint8_t sysid = 1)
+    {
+        mavlink_message_t msg;
+        mavlink_msg_command_ack_pack_chan (sysid, 1, autopilot_tx_channel, &msg, command, result, 0, 0, target_system,
+                                           fmu_comp_id);
+        sendMsg (msg);
+    }
+
     /* Build a valid HEARTBEAT frame's raw wire bytes without sending it, so a
      * fuzz test can truncate or corrupt them before injecting via sendRaw().
      */
+
     auto
     packHeartbeat (uint8_t type = MAV_TYPE_QUADROTOR) -> std::vector<uint8_t>
     {
@@ -673,13 +685,15 @@ constexpr long test_smm_connect_timeout_s = 5;
 constexpr long test_smm_transfer_timeout_s = 10;
 constexpr uint32_t test_mav_connect_timeout_ms = 2000;
 constexpr uint32_t test_mav_send_timeout_ms = 2000;
+constexpr uint32_t test_disarm_reply_timeout_ms = 500;
 constexpr MavParams test_mav_params{ test_goto_altitude_m,
                                      test_altitude_floor_m,
                                      test_altitude_cap_m,
                                      test_position_stream_interval_us,
                                      test_battery_stream_interval_us,
                                      test_mav_connect_timeout_ms,
-                                     test_mav_send_timeout_ms };
+                                     test_mav_send_timeout_ms,
+                                     test_disarm_reply_timeout_ms };
 constexpr auto io_timeout = std::chrono::seconds (8);
 /* Bound for asserting a message is *not* sent: unlike a positive wait, there is no early
  * exit (the loop must run out the clock), so this stays far shorter than io_timeout. Any
@@ -882,6 +896,218 @@ TEST_CASE ("mav_connection reports the link down at cold start, then up once a h
             return recorder.lastStatus () == MavCommsStatus::ok;
         },
         io_timeout));
+}
+
+namespace
+{
+/* Records what the disarm-result callback reports, from whichever MAV thread
+ * reports it. */
+class DisarmRecorder
+{
+  public:
+    void
+    record (uint64_t request_id, DisarmResult result)
+    {
+        std::lock_guard<std::mutex> lk (this->mtx);
+        this->results.push_back (result);
+        this->ids.push_back (request_id);
+    }
+    auto
+    idsSnapshot () -> std::vector<uint64_t>
+    {
+        std::lock_guard<std::mutex> lk (this->mtx);
+        return this->ids;
+    }
+    auto
+    snapshot () -> std::vector<DisarmResult>
+    {
+        std::lock_guard<std::mutex> lk (this->mtx);
+        return this->results;
+    }
+
+  private:
+    std::mutex mtx{};
+    std::vector<DisarmResult> results{};
+    std::vector<uint64_t> ids{};
+};
+
+/* Wait for the FMU's ARM_DISARM COMMAND_LONG, skipping the stream requests it
+ * also sends as COMMAND_LONGs. */
+auto
+recv_disarm (MavLoopbackServer &server, mavlink_message_t &out) -> bool
+{
+    for (int i = 0; i < 8; i++)
+    {
+        if (!server.recvMessage (MAVLINK_MSG_ID_COMMAND_LONG, out, io_timeout))
+        {
+            return false;
+        }
+        if (mavlink_msg_command_long_get_command (&out) == MAV_CMD_COMPONENT_ARM_DISARM)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The answered-disarm tests use a reply deadline long enough that a slow
+ * loopback round trip under the sanitizers cannot be overtaken by it; only the
+ * no-reply test wants the short test_mav_params one. */
+constexpr MavParams answered_disarm_params = []
+{
+    MavParams p = test_mav_params;
+    p.disarm_reply_timeout_ms = 5000;
+    return p;
+}();
+
+/* Connect a mav_connection to `server`, with its disarm results recorded. */
+void
+start_for_disarm (mav_connection &conn, MavLoopbackServer &server, DisarmRecorder &recorder)
+{
+    conn.registerDisarmResultCB ([&recorder] (uint64_t request_id, DisarmResult result)
+                                 { recorder.record (request_id, result); });
+    conn.start ();
+    REQUIRE (server.waitForClient (io_timeout));
+}
+} // namespace
+
+TEST_CASE ("an operator disarm is sent unforced and the autopilot's refusal is reported", "[mav_io][TC-MAV-011]")
+{
+    reset_mav_parser ();
+    MavLoopbackServer server;
+    DisarmRecorder recorder;
+    mav_connection conn ("127.0.0.1", server.port (), answered_disarm_params, test_logger);
+    start_for_disarm (conn, server, recorder);
+
+    REQUIRE (conn.requestDisarm ().has_value ());
+    mavlink_message_t msg;
+    REQUIRE (recv_disarm (server, msg));
+    /* param1 0 = disarm; param2 0 = not forced, which is what lets ArduPilot
+     * refuse it in flight. */
+    REQUIRE (mavlink_msg_command_long_get_param1 (&msg) == 0.0F);
+    REQUIRE (mavlink_msg_command_long_get_param2 (&msg) == 0.0F);
+
+    server.sendCommandAck (MAV_CMD_COMPONENT_ARM_DISARM, MAV_RESULT_FAILED);
+    REQUIRE (MavLoopbackServer::waitFor ([&] () { return !recorder.snapshot ().empty (); }, io_timeout));
+    REQUIRE (recorder.snapshot () == std::vector<DisarmResult>{ DisarmResult::refused });
+
+    /* Settled once: a duplicate ack, and the deadline passing, report nothing
+     * more. */
+    server.sendCommandAck (MAV_CMD_COMPONENT_ARM_DISARM, MAV_RESULT_ACCEPTED);
+    std::this_thread::sleep_for (std::chrono::milliseconds (answered_disarm_params.disarm_reply_timeout_ms + 1500));
+    REQUIRE (recorder.snapshot ().size () == 1);
+}
+
+TEST_CASE ("an operator disarm the autopilot accepts is reported accepted", "[mav_io][TC-MAV-011]")
+{
+    reset_mav_parser ();
+    MavLoopbackServer server;
+    DisarmRecorder recorder;
+    mav_connection conn ("127.0.0.1", server.port (), answered_disarm_params, test_logger);
+    start_for_disarm (conn, server, recorder);
+
+    REQUIRE (conn.requestDisarm ().has_value ());
+    mavlink_message_t msg;
+    REQUIRE (recv_disarm (server, msg));
+    server.sendCommandAck (MAV_CMD_COMPONENT_ARM_DISARM, MAV_RESULT_ACCEPTED);
+    REQUIRE (MavLoopbackServer::waitFor ([&] () { return !recorder.snapshot ().empty (); }, io_timeout));
+    REQUIRE (recorder.snapshot () == std::vector<DisarmResult>{ DisarmResult::accepted });
+}
+
+TEST_CASE ("an ack for another ground station's disarm does not settle ours, and silence reports no reply",
+           "[mav_io][TC-MAV-011]")
+{
+    reset_mav_parser ();
+    MavLoopbackServer server;
+    DisarmRecorder recorder;
+    mav_connection conn ("127.0.0.1", server.port (), test_mav_params, test_logger);
+    start_for_disarm (conn, server, recorder);
+
+    REQUIRE (conn.requestDisarm ().has_value ());
+    mavlink_message_t msg;
+    REQUIRE (recv_disarm (server, msg));
+    /* Addressed to a GCS at sysid 255, and an ack for a different command:
+     * neither answers this FMU's disarm. */
+    server.sendCommandAck (MAV_CMD_COMPONENT_ARM_DISARM, MAV_RESULT_ACCEPTED, 255);
+    server.sendCommandAck (MAV_CMD_SET_MESSAGE_INTERVAL, MAV_RESULT_FAILED);
+
+    /* The deadline (checked once a second by the heartbeat loop) settles it. */
+    REQUIRE (MavLoopbackServer::waitFor ([&] () { return !recorder.snapshot ().empty (); }, io_timeout));
+    REQUIRE (recorder.snapshot () == std::vector<DisarmResult>{ DisarmResult::no_reply });
+}
+
+TEST_CASE ("an ack from a system other than the autopilot does not settle a disarm", "[mav_io][TC-MAV-011]")
+{
+    reset_mav_parser ();
+    MavLoopbackServer server;
+    DisarmRecorder recorder;
+    mav_connection conn ("127.0.0.1", server.port (), answered_disarm_params, test_logger);
+    start_for_disarm (conn, server, recorder);
+
+    REQUIRE (conn.requestDisarm ().has_value ());
+    mavlink_message_t msg;
+    REQUIRE (recv_disarm (server, msg));
+    /* Right command, addressed to us, but from sysid 2: not our autopilot. */
+    server.sendCommandAck (MAV_CMD_COMPONENT_ARM_DISARM, MAV_RESULT_ACCEPTED, 200, 2);
+    server.sendCommandAck (MAV_CMD_COMPONENT_ARM_DISARM, MAV_RESULT_FAILED);
+    REQUIRE (MavLoopbackServer::waitFor ([&] () { return !recorder.snapshot ().empty (); }, io_timeout));
+    REQUIRE (recorder.snapshot () == std::vector<DisarmResult>{ DisarmResult::refused });
+}
+
+TEST_CASE ("a repeat disarm takes a new id and its answer carries it", "[mav_io][TC-MAV-011]")
+{
+    reset_mav_parser ();
+    MavLoopbackServer server;
+    DisarmRecorder recorder;
+    mav_connection conn ("127.0.0.1", server.port (), answered_disarm_params, test_logger);
+    start_for_disarm (conn, server, recorder);
+
+    auto first = conn.requestDisarm ();
+    auto second = conn.requestDisarm ();
+    REQUIRE (first.has_value ());
+    REQUIRE (second.has_value ());
+    REQUIRE (*first != *second);
+    mavlink_message_t msg;
+    REQUIRE (recv_disarm (server, msg));
+    server.sendCommandAck (MAV_CMD_COMPONENT_ARM_DISARM, MAV_RESULT_ACCEPTED);
+    REQUIRE (MavLoopbackServer::waitFor ([&] () { return !recorder.snapshot ().empty (); }, io_timeout));
+    REQUIRE (recorder.idsSnapshot () == std::vector<uint64_t>{ *second });
+}
+
+TEST_CASE ("a disarm the autopilot refuses leaves a goto upload in progress to finish", "[mav_io][TC-MAV-011]")
+{
+    reset_mav_parser ();
+    MavLoopbackServer server;
+    CommsRecorder comms;
+    DisarmRecorder recorder;
+    mav_connection conn ("127.0.0.1", server.port (), answered_disarm_params, test_logger);
+    conn.registerMavCommsStatusCB ([&comms] (MavCommsStatus status) { comms.record (status); });
+    start_for_disarm (conn, server, recorder);
+    REQUIRE (waitForColdStartThenUp (server, comms));
+
+    conn.commandGoto (Point (-43.5, 172.6));
+    mavlink_message_t msg;
+    REQUIRE (server.recvMessage (MAVLINK_MSG_ID_MISSION_COUNT, msg, io_timeout));
+    const uint8_t mission_type = mavlink_msg_mission_count_get_mission_type (&msg);
+    const uint16_t count = mavlink_msg_mission_count_get_count (&msg);
+    for (uint16_t seq = 0; seq < count; seq++)
+    {
+        server.sendMissionRequestInt (seq, mission_type);
+        REQUIRE (server.recvMessage (MAVLINK_MSG_ID_MISSION_ITEM_INT, msg, io_timeout));
+    }
+
+    /* The operator's DISARM arrives mid-upload and the autopilot, flying,
+     * refuses it. */
+    REQUIRE (conn.requestDisarm ().has_value ());
+    REQUIRE (recv_disarm (server, msg));
+    server.sendCommandAck (MAV_CMD_COMPONENT_ARM_DISARM, MAV_RESULT_FAILED);
+    REQUIRE (MavLoopbackServer::waitFor ([&] () { return !recorder.snapshot ().empty (); }, io_timeout));
+
+    /* The goto carries on: the upload's ACK still selects the mission and
+     * engages AUTO, exactly as with no DISARM in between. */
+    server.sendMissionAck (mission_type);
+    REQUIRE (server.recvMessage (MAVLINK_MSG_ID_MISSION_SET_CURRENT, msg, io_timeout));
+    REQUIRE (server.recvMessage (MAVLINK_MSG_ID_SET_MODE, msg, io_timeout));
 }
 
 TEST_CASE ("start() does not block beyond the configured connect deadline against a black-holed endpoint", "[mav_io]")
