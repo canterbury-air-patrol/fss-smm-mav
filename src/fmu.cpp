@@ -269,13 +269,104 @@ FMUStateMachine::actionState (FMUState state) -> bool
 }
 
 auto
+FMUStateMachine::latchEngaged () const -> bool
+{
+    return this->terminated || this->low_battery || this->fss_comms_lost || this->mav_comms_lost
+           || this->altitude_breach;
+}
+
+auto
+FMUStateMachine::requestDisarm () -> FSSCommandResolution
+{
+    FSSCommandResolution res;
+    {
+        std::lock_guard<std::mutex> lk (this->lock);
+        /* A repeat DISARM replaces one still waiting; the event loop has
+         * already acked the earlier one superseded. */
+        this->disarm_request.reset ();
+        if (this->latchEngaged ())
+        {
+            /* The latch is in control, exactly as for any other command. Not
+             * retained in fss_command: see FSSNewCommand() in fmu.hpp. */
+            res.outcome = fss_command_superseded;
+            res.superseding_state = this->current_state;
+            return res;
+        }
+    }
+    /* Outside the lock, as actionState() is: an IMAV call must not be made from
+     * inside the critical section (docs/threading.md). Nothing can answer it
+     * before disarm_request is set below: the answer is an event, and this is
+     * the event loop. */
+    auto request_id = this->mav.requestDisarm ();
+    if (!request_id.has_value ())
+    {
+        res.outcome = fss_command_rejected;
+        return res;
+    }
+    {
+        std::lock_guard<std::mutex> lk (this->lock);
+        this->disarm_request = request_id;
+    }
+    res.outcome = fss_command_pending;
+    return res;
+}
+
+auto
+FMUStateMachine::disarmResult (uint64_t request_id, DisarmResult result) -> std::optional<FSSCommandResolution>
+{
+    this->assert_event_loop_thread ();
+    std::optional<FMUState> changed_to;
+    FSSCommandResolution res;
+    {
+        std::lock_guard<std::mutex> lk (this->lock);
+        if (this->disarm_request != request_id)
+        {
+            return std::nullopt;
+        }
+        this->disarm_request.reset ();
+        if (result != DisarmResult::accepted)
+        {
+            res.outcome = fss_command_rejected;
+            return res;
+        }
+        this->fss_command = fss_cmd_disarm;
+        this->fss_command_target = {};
+        changed_to = this->updateState ();
+        /* Actioned whatever updateState() chose: the autopilot has disarmed,
+         * and that is what the operator needs to hear. A latch that engaged
+         * while the answer was in flight still holds current_state, but an
+         * aircraft that has disarmed is on the ground; nothing it would do
+         * undoes that. transitioned reports whether the FMU's state moved, so
+         * a DISARM of an aircraft already disarmed (ArduPilot accepts it) is a
+         * noop, as any other already-in-state command is. */
+        res.outcome = fss_command_actioned;
+        res.transitioned = changed_to.has_value ();
+    }
+    if (changed_to)
+    {
+        /* Re-sends a plain disarm the autopilot has just accepted, which it
+         * accepts again; the rest of entering the state (cancelling the search,
+         * the state-change report) is what this is for. */
+        this->actionState (*changed_to);
+    }
+    return res;
+}
+
+auto
 FMUStateMachine::FSSNewCommand (FSSCommand cmd, const FSSCommandTarget &target) -> FSSCommandResolution
 {
     this->assert_event_loop_thread ();
+    if (cmd == fss_cmd_disarm)
+    {
+        return this->requestDisarm ();
+    }
     std::optional<FMUState> changed_to;
     FSSCommandResolution resolution;
     {
         std::lock_guard<std::mutex> lk (this->lock);
+        /* This command replaces a DISARM still waiting for the autopilot's
+         * answer; the event loop acks that DISARM superseded. */
+        this->disarm_request.reset ();
         this->fss_command = cmd;
         /* Retain the command's target atomically with the command itself, so a
          * later re-entry into goto/altitude (e.g. a comms latch clearing) actions

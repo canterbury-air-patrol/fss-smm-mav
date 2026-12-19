@@ -58,7 +58,8 @@ class App
                                                  static_cast<uint32_t> (cfg.position_stream_interval_ms) * 1000U,
                                                  static_cast<uint32_t> (cfg.battery_stream_interval_ms) * 1000U,
                                                  static_cast<uint32_t> (cfg.mav_connect_timeout_s) * 1000U,
-                                                 static_cast<uint32_t> (cfg.mav_send_timeout_s) * 1000U },
+                                                 static_cast<uint32_t> (cfg.mav_send_timeout_s) * 1000U,
+                                                 default_disarm_reply_timeout_ms },
                                       logger)),
           smm (std::make_unique<SMM> (*mav, logger, cfg.altitude_cap_m, cfg.altitude_floor_m, cfg.camera_fov_deg,
                                       static_cast<uint64_t> (cfg.smm_position_report_interval_ms),
@@ -105,6 +106,9 @@ class App
         mav->registerMavCommsStatusCB ([this] (MavCommsStatus status)
                                        { enqueue_event (std::make_shared<event> (status)); });
         mav->registerAutopilotRestartCB ([this] { enqueue_event (std::make_shared<event> (MavAutopilotRestart{})); });
+        mav->registerDisarmResultCB (
+            [this] (uint64_t request_id, DisarmResult result)
+            { enqueue_event (std::make_shared<event> (MavDisarmResult{ request_id, result })); });
 
         /* SMM I/O runs on its own worker thread; its flight outcomes come back
          * through the event queue so they are applied on the event-loop thread,

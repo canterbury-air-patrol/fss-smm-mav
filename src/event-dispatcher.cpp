@@ -55,6 +55,31 @@ EventDispatcher::dispatch (const event &e)
             {
                 logger.log (std::string ("CMD fss ") + fss_cmd_name (ce.command));
                 FSSCommandResolution res = state_machine.FSSNewCommand (ce.command, ce.target);
+                /* Any FSS command, a repeat DISARM included, replaces a DISARM
+                 * still waiting for the autopilot (the state machine has dropped
+                 * it too). Ack that one superseded by the newer command rather
+                 * than leaving it without a terminal outcome. */
+                if (pending_disarm_ack)
+                {
+                    FSSCommandResolution replaced;
+                    replaced.outcome = fss_command_superseded;
+                    replaced.newer_command = true;
+                    fss.postAck (pending_disarm_ack, replaced);
+                    pending_disarm_ack = nullptr;
+                }
+                if (res.outcome == fss_command_pending)
+                {
+                    /* A DISARM sent to the autopilot: its answer, not this event,
+                     * decides the outcome (MavDisarmResult below). */
+                    logger.log ("CMD fss disarm sent; waiting for the autopilot to accept or refuse it");
+                    pending_disarm_ack = ce.ack;
+                    return;
+                }
+                if (res.outcome == fss_command_rejected)
+                {
+                    logger.log (LogLevel::warning, std::string ("CMD fss ") + fss_cmd_name (ce.command)
+                                                       + " rejected: it could not be sent to the autopilot");
+                }
                 /* Acknowledge the resolved outcome back to FSS (no-op unless the
                  * originating connection negotiated the command-ack feature).
                  * Routed through the FSS send worker rather than sent inline: the
@@ -63,6 +88,34 @@ EventDispatcher::dispatch (const event &e)
                 if (ce.ack)
                 {
                     fss.postAck (ce.ack, res);
+                }
+            },
+            [&] (const MavDisarmResult &dr)
+            {
+                auto res = state_machine.disarmResult (dr.request_id, dr.result);
+                if (!res.has_value ())
+                {
+                    /* Nothing waiting: a later command replaced the DISARM. */
+                    logger.log (LogLevel::debug, "DISARM answer from the autopilot with no DISARM waiting; ignored");
+                    return;
+                }
+                switch (dr.result)
+                {
+                    case DisarmResult::accepted:
+                        logger.log ("CMD fss disarm accepted by the autopilot");
+                        break;
+                    case DisarmResult::refused:
+                        logger.log (LogLevel::warning, "CMD fss disarm refused by the autopilot; the aircraft stays "
+                                                       "armed (in flight, TERM is the motor stop)");
+                        break;
+                    case DisarmResult::no_reply:
+                        logger.log (LogLevel::warning, "CMD fss disarm unanswered by the autopilot; reported rejected");
+                        break;
+                }
+                if (pending_disarm_ack)
+                {
+                    fss.postAck (pending_disarm_ack, *res);
+                    pending_disarm_ack = nullptr;
                 }
             },
             [&] (FSSCommsStatus status)

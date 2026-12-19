@@ -35,6 +35,18 @@ MAV::disarm () -> bool
 }
 
 auto
+MAV::requestDisarm () -> std::optional<uint64_t>
+{
+    return this->connection->requestDisarm ();
+}
+
+void
+MAV::registerDisarmResultCB (notify_disarm_result_cb cb)
+{
+    this->connection->registerDisarmResultCB (std::move (cb));
+}
+
+auto
 MAV::terminate () -> bool
 {
     switch (this->action)

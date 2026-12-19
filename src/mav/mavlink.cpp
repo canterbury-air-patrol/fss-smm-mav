@@ -1,6 +1,7 @@
 #include "addr-resolve.hpp"
 #include "altitude-units.hpp"
 #include "battery-voltage.hpp"
+#include "disarm-reply.hpp"
 #include "failsafe-params.hpp"
 #include "internal.hpp"
 #include "latlon-encoding.hpp"
@@ -85,6 +86,10 @@ mav_connection::heartbeat_loop ()
          * heartbeat then reports the link back up. Keeping the report in one place
          * also means the callback is only ever invoked from this thread. */
         uint64_t now = current_timestamp_ms ();
+        /* An operator DISARM the autopilot never answered must still resolve:
+         * the operator is waiting on it. Checked here because this loop is the
+         * connection's only timer. */
+        this->checkDisarmReplyDeadline (now);
         uint64_t last_heartbeat = this->last_heartbeat_ts.load ();
         bool up = mav_comms_is_up (fd_open, now, last_heartbeat, heartbeat_timeout_ms);
         if (up != this->mav_comms_ok.load ())
@@ -333,16 +338,19 @@ mav_connection::commandRTLForUpload () -> bool
 }
 
 auto
-mav_connection::commandDisARM () -> bool
+mav_connection::sendUnforcedDisarm () -> bool
 {
     mavlink_message_t msg;
-    bool sent;
-    {
-        std::lock_guard<std::mutex> lk (this->send_lock);
-        mavlink_msg_command_long_pack_chan (SYS_ID, COMP_ID, MAV_SEND_CHANNEL, &msg, TARGET_SYS_ID, TARGET_COMP_ID,
-                                            MAV_CMD_COMPONENT_ARM_DISARM, 0, 0, 0, 0, 0, 0, 0, 0);
-        sent = this->sendMavLinkMsgLocked (&msg);
-    }
+    std::lock_guard<std::mutex> lk (this->send_lock);
+    mavlink_msg_command_long_pack_chan (SYS_ID, COMP_ID, MAV_SEND_CHANNEL, &msg, TARGET_SYS_ID, TARGET_COMP_ID,
+                                        MAV_CMD_COMPONENT_ARM_DISARM, 0, 0, 0, 0, 0, 0, 0, 0);
+    return this->sendMavLinkMsgLocked (&msg);
+}
+
+auto
+mav_connection::commandDisARM () -> bool
+{
+    bool sent = this->sendUnforcedDisarm ();
     bool upload_invalidated;
     {
         std::lock_guard<std::mutex> lk{ this->state_lock };
@@ -353,6 +361,72 @@ mav_connection::commandDisARM () -> bool
         this->logUploadInvalidated ("disarm");
     }
     return sent;
+}
+
+auto
+mav_connection::requestDisarm () -> std::optional<uint64_t>
+{
+    /* Arm the wait before transmitting: the autopilot can answer before the
+     * send returns, and that answer must find the request outstanding. A repeat
+     * request while one is outstanding takes a new id and restarts the
+     * deadline.
+     *
+     * Deliberately not commandDisARM(): that also abandons any mission upload
+     * in progress, which is right once the aircraft has disarmed (the accepted
+     * path re-enters fmu_state_disarmed, whose actionState() calls it) but
+     * wrong for a DISARM the autopilot refuses in flight, after which the goto
+     * or search must carry on. */
+    uint64_t request_id;
+    {
+        std::lock_guard<std::mutex> lk{ this->state_lock };
+        this->disarm_reply_pending = true;
+        this->disarm_reply_deadline_ms = current_timestamp_ms () + this->disarm_reply_timeout_ms;
+        request_id = ++this->disarm_request_id;
+    }
+    if (this->sendUnforcedDisarm ())
+    {
+        return request_id;
+    }
+    /* Never sent, so no answer is coming and none is reported: the caller
+     * learns of the failure from the return value instead. */
+    std::lock_guard<std::mutex> lk{ this->state_lock };
+    this->disarm_reply_pending = false;
+    return std::nullopt;
+}
+
+void
+mav_connection::settleDisarmRequest (DisarmResult result)
+{
+    uint64_t request_id;
+    {
+        std::lock_guard<std::mutex> lk{ this->state_lock };
+        if (!this->disarm_reply_pending)
+        {
+            return;
+        }
+        this->disarm_reply_pending = false;
+        request_id = this->disarm_request_id;
+    }
+    if (this->disarm_result_cb)
+    {
+        this->disarm_result_cb (request_id, result);
+    }
+}
+
+void
+mav_connection::checkDisarmReplyDeadline (uint64_t now_ms)
+{
+    bool overdue;
+    {
+        std::lock_guard<std::mutex> lk{ this->state_lock };
+        overdue = this->disarm_reply_pending && now_ms >= this->disarm_reply_deadline_ms;
+    }
+    if (overdue)
+    {
+        this->logger.log (LogLevel::warning, "No reply from the autopilot to DISARM within "
+                                                 + std::to_string (this->disarm_reply_timeout_ms) + " ms");
+        this->settleDisarmRequest (DisarmResult::no_reply);
+    }
 }
 
 auto
@@ -1084,9 +1158,26 @@ mav_connection::processMavLinkMsg (mavlink_message_t *msg, mavlink_status_t *sta
             this->checkFailsafeParamReply (param_id_buf, value);
         }
         break;
+        case MAVLINK_MSG_ID_COMMAND_ACK:
+        {
+            /* Only the answer to an operator DISARM is acted on; every other
+             * command this FMU sends is judged by its effect (the mode in the
+             * next heartbeat, the mission handshake), not by its ack. */
+            if (!this->isFromAutopilot (msg))
+            {
+                break;
+            }
+            auto reply = disarm_reply_from_ack (mavlink_msg_command_ack_get_command (msg),
+                                                mavlink_msg_command_ack_get_result (msg),
+                                                mavlink_msg_command_ack_get_target_system (msg), SYS_ID);
+            if (reply.has_value ())
+            {
+                this->settleDisarmRequest (*reply);
+            }
+        }
+        break;
         case MAVLINK_MSG_ID_ADSB_VEHICLE:
         case MAVLINK_MSG_ID_COLLISION:
-        case MAVLINK_MSG_ID_COMMAND_ACK:
         case MAVLINK_MSG_ID_GPS_GLOBAL_ORIGIN:
         case MAVLINK_MSG_ID_SYS_STATUS:
         case MAVLINK_MSG_ID_TIMESYNC:
@@ -1468,7 +1559,7 @@ mav_connection::mav_connection (std::string t_addr, uint16_t t_port, const MavPa
       position_stream_interval_us (t_params.position_stream_interval_us),
       battery_stream_interval_us (t_params.battery_stream_interval_us),
       connect_timeout_ms (t_params.mav_connect_timeout_ms), send_timeout_ms (t_params.mav_send_timeout_ms),
-      term_action (t_term_action), logger (t_logger)
+      disarm_reply_timeout_ms (t_params.disarm_reply_timeout_ms), term_action (t_term_action), logger (t_logger)
 {
 }
 
@@ -1681,4 +1772,10 @@ void
 mav_connection::registerAutopilotRestartCB (notify_autopilot_restart_cb cb)
 {
     this->autopilot_restart_cb = std::move (cb);
+}
+
+void
+mav_connection::registerDisarmResultCB (notify_disarm_result_cb cb)
+{
+    this->disarm_result_cb = std::move (cb);
 }

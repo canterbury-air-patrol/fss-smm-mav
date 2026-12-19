@@ -5,6 +5,7 @@
 #include "../smm/smm-types.hpp"
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 /* Deliberately has no "search" member. Entering a search is not a mode command:
  * FMUStateMachine::actionState() drives fmu_state_searching through
@@ -43,7 +44,21 @@ class IMAV
      * went out. gotoPosition only stashes the target — the goto is transmitted by
      * the following setMode(flight_mode_goto) — so it has nothing to report. */
     virtual auto setMode (flight_mode fm) -> bool = 0;
+    /* Re-apply a disarm the autopilot has already accepted (the state machine
+     * re-entering fmu_state_disarmed). Sent unforced; nothing waits for the
+     * reply. */
     virtual auto disarm () -> bool = 0;
+    /* An operator DISARM: send an unforced disarm and report the autopilot's
+     * answer through the disarm-result callback -- accepted or refused from its
+     * COMMAND_ACK, or no_reply if none arrives in time. ArduPilot refuses an
+     * unforced disarm when its own flight detection says it is flying (Copter:
+     * not landed; Plane: is_flying()), which is the point: TERM is the in-flight
+     * motor stop. Unlike disarm(), sending it does not abandon a mission upload
+     * in progress; a refused DISARM must leave the aircraft doing what it was.
+     * Returns the request's id, which the result carries, or nullopt if the
+     * disarm could not be sent, in which case no result follows. */
+    virtual auto requestDisarm () -> std::optional<uint64_t> = 0;
+    virtual void registerDisarmResultCB (notify_disarm_result_cb cb) = 0;
     virtual auto terminate () -> bool = 0;
     virtual void gotoPosition (Point to) = 0;
     virtual auto setAltitude (uint32_t alt) -> bool = 0;

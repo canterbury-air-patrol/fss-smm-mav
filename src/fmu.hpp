@@ -52,6 +52,14 @@ class FMUStateMachine
      * changed is what updateState() actually selected (nullopt when no
      * transition occurred). Must be called with this->lock held. */
     auto resolveFSSCommand (FMUState desired, const std::optional<FMUState> &changed) -> FSSCommandResolution;
+    /* An operator DISARM, which FSSNewCommand() hands here: see
+     * FSSNewCommand(). Takes this->lock itself. */
+    auto requestDisarm () -> FSSCommandResolution;
+    /* True while a latch overrides the operator's command: terminate, low
+     * battery, either comms failsafe, or a sustained altitude-cap breach --
+     * every case in which updateState() would not select commandedState().
+     * Must be called with this->lock held. */
+    auto latchEngaged () const -> bool;
     /* Carry out the side effects of entering `state` (command the MAV, cancel the
      * search, fire the state-change callback). Returns whether the MAV command was
      * transmitted; a false result is not recorded anywhere, because the recovery
@@ -119,6 +127,12 @@ class FMUStateMachine
      * that already terminated) even though it cannot undo the airframe action.
      * Recovery requires an FMU restart, matching the low_battery latch. */
     bool terminated{ false };
+    /* The IMAV request id of an operator DISARM sent to the autopilot, from
+     * sending it until the autopilot answers it (disarmResult()) or a later FSS
+     * command replaces it. A DISARM changes no state until the autopilot
+     * accepts it: ArduPilot refuses an unforced disarm in flight, and the state
+     * machine must not claim a disarm the aircraft never made. */
+    std::optional<uint64_t> disarm_request{};
     /* Starts ENGAGED, unlike mav_comms_lost: "we have never heard from FSS" is
      * the same thing as "we have lost FSS", so the comms-loss failsafe is armed
      * from construction and only a real fss_comms_okay report clears it. The
@@ -168,8 +182,28 @@ class FMUStateMachine
     void setStateChangeCB (std::function<void (FMUState)> cb);
     /* Apply an FSS command (carrying its own goto/altitude target, default for
      * commands with none) and report how it resolved (actioned vs superseded by a
-     * higher-priority latch), so the caller can acknowledge it to FSS. */
+     * higher-priority latch), so the caller can acknowledge it to FSS.
+     *
+     * DISARM is the exception: it is a request to the autopilot, not a state
+     * the FMU can enter on its own say-so. With no latch engaged it is sent
+     * and resolves fss_command_pending -- the caller holds the ack until
+     * disarmResult() reports the autopilot's answer -- or
+     * fss_command_rejected if it could not be sent. Under a latch it is
+     * superseded like any other command, but not retained: a DISARM is not
+     * re-applied when a comms latch clears later, since the operator who sent
+     * it was told it did not happen. Any other command, or a repeat DISARM,
+     * replaces a DISARM still waiting for its answer. The autopilot may still
+     * act on the replaced one: if it accepts after the operator has moved on,
+     * the aircraft (on the ground, or it would have refused) is disarmed and
+     * the FMU's state does not say so. Re-sending DISARM puts that right. */
     auto FSSNewCommand (FSSCommand cmd, const FSSCommandTarget &target = {}) -> FSSCommandResolution;
+    /* The autopilot's answer to the DISARM sent by FSSNewCommand(), with the
+     * IMAV request id it answers. Returns the DISARM's resolution, or nullopt
+     * when that DISARM is no longer waiting (a later command replaced it, or
+     * the answer is a duplicate). Accepted: the FMU enters fmu_state_disarmed
+     * and the DISARM is actioned (noop if it was already disarmed). Refused or
+     * no reply: no state change, and the DISARM is rejected. */
+    auto disarmResult (uint64_t request_id, DisarmResult result) -> std::optional<FSSCommandResolution>;
     void SMMNewCommand (SMMCommand cmd);
     /* Report the latest battery reading's low/not-low state. Called for *every*
      * reading (not only low ones) so the consecutive-low run can be tracked:

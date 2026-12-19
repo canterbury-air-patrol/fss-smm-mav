@@ -14,7 +14,12 @@
  *   - noop:     the command resolved to the state already current (nothing
  *               transitioned) — distinct from actioned so the operator is not
  *               shown a phantom transition.
- *   - superseded: a higher-priority latch blocked the command. */
+ *   - superseded: a higher-priority latch blocked the command, or a newer
+ *                 command replaced it while it was pending.
+ *   - rejected:   the autopilot refused the command or never answered it, or it
+ *                 could not be sent (DISARM).
+ * A pending resolution is never meant to be acked; it maps to the non-terminal
+ * received rather than to anything claiming an outcome. */
 inline auto
 fss_command_ack_outcome_for (const FSSCommandResolution &res)
     -> flight_safety_system::transport::fss_command_ack_outcome
@@ -22,6 +27,17 @@ fss_command_ack_outcome_for (const FSSCommandResolution &res)
     if (res.outcome == fss_command_superseded)
     {
         return flight_safety_system::transport::command_ack_superseded;
+    }
+    if (res.outcome == fss_command_rejected)
+    {
+        return flight_safety_system::transport::command_ack_rejected;
+    }
+    if (res.outcome == fss_command_pending)
+    {
+        /* Not a terminal outcome: the event loop never acks a pending command.
+         * Map it to the non-terminal "received" so that a mistake there cannot
+         * tell the operator the command took effect. */
+        return flight_safety_system::transport::command_ack_received;
     }
     if (res.transitioned)
     {
@@ -42,11 +58,16 @@ inline constexpr auto stale_command_ack_reason = flight_safety_system::transport
 /* Map the superseding latch to the dedicated ack reason. low-battery RTL and
  * comms-loss failsafe both fly an RTL but must stay distinguishable, so the
  * reason is a dedicated enum rather than a command value. Only the autonomous
- * latches that can pre-empt an operator command appear here; anything else
- * (including a non-superseded outcome) is supersede_none. */
+ * latches that can pre-empt an operator command appear here, plus
+ * newer_command for a pending command (DISARM) a later one replaced; anything
+ * else (including a non-superseded outcome) is supersede_none. */
 inline auto
 fss_command_ack_reason_for (const FSSCommandResolution &res) -> flight_safety_system::transport::fss_command_ack_reason
 {
+    if (res.outcome == fss_command_superseded && res.newer_command)
+    {
+        return flight_safety_system::transport::supersede_newer_command;
+    }
     if (res.outcome != fss_command_superseded || !res.superseding_state.has_value ())
     {
         return flight_safety_system::transport::supersede_none;

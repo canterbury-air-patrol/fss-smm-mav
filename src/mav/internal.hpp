@@ -214,9 +214,11 @@ class mav_connection
     std::atomic<bool> mav_comms_ok{ true };
     notify_mav_comms_cb mav_comms_cb{};
     notify_autopilot_restart_cb autopilot_restart_cb{};
+    notify_disarm_result_cb disarm_result_cb{};
     mav_systems systems{};
     /* state_lock guards: last_position, search, search_loaded,
      * search_loading, goto_active, goto_position, goto_ack_pending,
+     * disarm_reply_pending, disarm_reply_deadline_ms, disarm_request_id,
      * pending_mode_command, retry_count, last_tried. Never held at the same
      * time as send_lock. docs/threading.md's "Data ownership and locks" table
      * is the canonical version of this list (and of the whole cross-thread
@@ -247,6 +249,19 @@ class mav_connection
      * the link is back, so what the flag buys is visibility of the gap, not
      * the recovery. */
     bool goto_ack_pending{ false };
+    /* True from an operator DISARM being sent (requestDisarm()) until the
+     * autopilot's COMMAND_ACK for it arrives or disarm_reply_deadline_ms
+     * passes, whichever is first; that settles it, once, through
+     * disarm_result_cb. Set before the disarm is transmitted, so a reply that
+     * beats the send's return still finds it. */
+    bool disarm_reply_pending{ false };
+    uint64_t disarm_reply_deadline_ms{ 0 };
+    /* Id of the latest operator DISARM, reported with its answer. A repeat
+     * request takes a new id: the autopilot's acks for the two cannot be told
+     * apart on the wire, so whichever answer comes first settles the newer
+     * request, but an answer the event loop already holds for the older one
+     * can then no longer be credited to the newer. */
+    uint64_t disarm_request_id{ 0 };
     /* The autopilot's own GPS health indicator (GPS_RAW_INT.fix_type), tracked
      * so a position report can carry whether its coordinates are backed by a
      * real fix. Defaults to NO_GPS — invalid — so a position sent before the
@@ -291,6 +306,9 @@ class mav_connection
      * connect_to_mav() when configuring the socket, so it needs no
      * locking. */
     uint32_t send_timeout_ms;
+    /* How long an operator DISARM waits for the autopilot's reply. Set once at
+     * construction and read only by requestDisarm(), so it needs no locking. */
+    uint32_t disarm_reply_timeout_ms;
     /* Selected --terminate-action, needed to decide which failsafe params are
      * worth sanity-checking. Set once at construction; read only on the recv
      * thread (checkFailsafeConfig/checkFailsafeParamReply), so it needs no
@@ -298,6 +316,17 @@ class mav_connection
     terminate_action term_action;
     ILogger &logger;
     auto sendMavLinkMsgLocked (mavlink_message_t *msg) -> bool;
+    /* Transmit an unforced MAV_CMD_COMPONENT_ARM_DISARM (disarm) and nothing
+     * else. */
+    auto sendUnforcedDisarm () -> bool;
+    /* Settle an outstanding operator DISARM with `result` and report it, if one
+     * is outstanding; otherwise do nothing, so a late or duplicate reply cannot
+     * be reported twice. Called from the recv thread (a COMMAND_ACK) and the
+     * heartbeat thread (the deadline), never with state_lock held. */
+    void settleDisarmRequest (DisarmResult result);
+    /* Heartbeat-loop check: settle an outstanding DISARM as no_reply once its
+     * deadline has passed. */
+    void checkDisarmReplyDeadline (uint64_t now_ms);
     auto sendMavLinkMsg (mavlink_message_t *msg) -> bool;
     /* Returns whether the SET_MODE was actually transmitted to the autopilot
      * (false when the link is down so the send was skipped). */
@@ -453,6 +482,11 @@ class mav_connection
     void commandAuto ();
     auto commandAltitude (uint32_t alt) -> bool;
     auto commandDisARM () -> bool;
+    /* An operator DISARM: the same unforced disarm as commandDisARM(), without
+     * abandoning a mission upload in progress, plus waiting for the autopilot's
+     * answer, which arrives through registerDisarmResultCB's callback. See
+     * IMAV::requestDisarm(). */
+    auto requestDisarm () -> std::optional<uint64_t>;
     auto commandForceDisARM () -> bool;
     auto commandManual () -> bool;
     auto commandTerminate () -> bool;
@@ -472,4 +506,5 @@ class mav_connection
     void registerBatteryCB (notify_battery_status_cb cb);
     void registerMavCommsStatusCB (notify_mav_comms_cb cb);
     void registerAutopilotRestartCB (notify_autopilot_restart_cb cb);
+    void registerDisarmResultCB (notify_disarm_result_cb cb);
 };

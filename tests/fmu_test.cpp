@@ -12,6 +12,7 @@
 #include "log-rotation.hpp"
 #include "logger.hpp"
 #include "mav/battery-voltage.hpp"
+#include "mav/disarm-reply.hpp"
 #include "mav/failsafe-params.hpp"
 #include "mav/internal.hpp"
 #include "mav/latlon-encoding.hpp"
@@ -57,6 +58,11 @@ class MockMAV : public IMAV
     int set_mode_calls{ 0 };
     bool disarmed{ false };
     int disarm_calls{ 0 };
+    /* Operator DISARMs sent through requestDisarm(); unlike disarm() these do
+     * not set `disarmed`, since only the autopilot's answer decides that. */
+    int disarm_requests{ 0 };
+    bool disarm_request_sends{ true };
+    uint64_t last_disarm_request_id{ 0 };
     bool terminated{ false };
     int terminate_calls{ 0 };
     uint32_t last_altitude{ 0 };
@@ -92,6 +98,20 @@ class MockMAV : public IMAV
         disarmed = true;
         disarm_calls++;
         return send_succeeds;
+    }
+    auto
+    requestDisarm () -> std::optional<uint64_t> override
+    {
+        disarm_requests++;
+        if (!disarm_request_sends)
+        {
+            return std::nullopt;
+        }
+        return ++last_disarm_request_id;
+    }
+    void
+    registerDisarmResultCB (notify_disarm_result_cb) override
+    {
     }
     auto
     terminate () -> bool override
@@ -209,6 +229,7 @@ class MockFSSReporter : public IFSSReporter
     BatteryData last_battery_status{};
     int report_battery_status_calls{ 0 };
     int post_ack_calls{ 0 };
+    std::vector<FSSCommandResolution> posted_acks{};
 
     MockFSSReporter () = default;
     MockFSSReporter (const MockFSSReporter &) = delete;
@@ -237,9 +258,10 @@ class MockFSSReporter : public IFSSReporter
         report_battery_status_calls++;
     }
     void
-    postAck (const fss_command_ack_responder &, const FSSCommandResolution &) override
+    postAck (const fss_command_ack_responder &, const FSSCommandResolution &res) override
     {
         post_ack_calls++;
+        posted_acks.push_back (res);
     }
 };
 
@@ -698,7 +720,9 @@ TEST_CASE ("disarm allowed when battery OK", "[state_machine][TC-MAV-016]")
 {
     auto [mav, smm, sm] = make_sm ();
 
-    sm->FSSNewCommand (fss_cmd_disarm);
+    REQUIRE (sm->FSSNewCommand (fss_cmd_disarm).outcome == fss_command_pending);
+    REQUIRE (mav->disarm_requests == 1);
+    REQUIRE (sm->disarmResult (mav->last_disarm_request_id, DisarmResult::accepted).has_value ());
 
     REQUIRE (mav->disarmed);
 }
@@ -1261,12 +1285,154 @@ TEST_CASE ("mav comms failure does not displace an active terminate", "[state_ma
     REQUIRE (mav->set_mode_calls == mode_calls);
 }
 
-TEST_CASE ("disarm command is actioned when no emergency", "[state_machine]")
+TEST_CASE ("disarm command is actioned once the autopilot accepts it", "[state_machine][TC-MAV-011]")
+{
+    auto [mav, smm, sm] = make_sm ();
+    FMUState last_state = fmu_state_manual;
+    sm->setStateChangeCB ([&] (FMUState s) { last_state = s; });
+
+    /* Sent, but nothing changes until the autopilot answers. */
+    auto sent = sm->FSSNewCommand (fss_cmd_disarm);
+    REQUIRE (sent.outcome == fss_command_pending);
+    REQUIRE (mav->disarm_requests == 1);
+    REQUIRE_FALSE (mav->disarmed);
+    REQUIRE (last_state == fmu_state_manual);
+
+    auto res = sm->disarmResult (mav->last_disarm_request_id, DisarmResult::accepted);
+    REQUIRE (res.has_value ());
+    REQUIRE (res->outcome == fss_command_actioned);
+    REQUIRE (res->transitioned);
+    REQUIRE (last_state == fmu_state_disarmed);
+    REQUIRE (mav->disarmed);
+}
+
+TEST_CASE ("a disarm the autopilot refuses is rejected and changes nothing", "[state_machine][TC-MAV-011]")
+{
+    auto [mav, smm, sm] = make_sm ();
+    sm->FSSNewCommand (fss_cmd_hold);
+    int mode_calls = mav->set_mode_calls;
+    FMUState last_state = fmu_state_manual;
+    sm->setStateChangeCB ([&] (FMUState s) { last_state = s; });
+
+    /* In flight ArduPilot refuses an unforced disarm: the operator must be told
+     * it did not happen, and the aircraft carries on with the hold. */
+    REQUIRE (sm->FSSNewCommand (fss_cmd_disarm).outcome == fss_command_pending);
+    auto res = sm->disarmResult (mav->last_disarm_request_id, DisarmResult::refused);
+    REQUIRE (res.has_value ());
+    REQUIRE (res->outcome == fss_command_rejected);
+    REQUIRE_FALSE (res->transitioned);
+    REQUIRE_FALSE (mav->disarmed);
+    REQUIRE (mav->set_mode_calls == mode_calls);
+    REQUIRE (last_state == fmu_state_manual);
+
+    /* Nor did the refused disarm become the command in effect: a comms drop and
+     * recovery returns to the hold, not to a disarm. */
+    sm->setCommsFailure (true);
+    sm->setCommsFailure (false);
+    REQUIRE (mav->last_mode == flight_mode_hold);
+    REQUIRE (mav->disarm_calls == 0);
+}
+
+TEST_CASE ("a disarm the autopilot never answers is rejected", "[state_machine][TC-MAV-011]")
 {
     auto [mav, smm, sm] = make_sm ();
 
     sm->FSSNewCommand (fss_cmd_disarm);
+    auto res = sm->disarmResult (mav->last_disarm_request_id, DisarmResult::no_reply);
+    REQUIRE (res.has_value ());
+    REQUIRE (res->outcome == fss_command_rejected);
+    REQUIRE_FALSE (mav->disarmed);
+}
+
+TEST_CASE ("a disarm that cannot be sent is rejected at once", "[state_machine][TC-MAV-011]")
+{
+    auto [mav, smm, sm] = make_sm ();
+    mav->disarm_request_sends = false;
+
+    REQUIRE (sm->FSSNewCommand (fss_cmd_disarm).outcome == fss_command_rejected);
+    /* No answer is coming, and a stray one must not be taken for it. */
+    REQUIRE_FALSE (sm->disarmResult (mav->last_disarm_request_id, DisarmResult::accepted).has_value ());
+    REQUIRE_FALSE (mav->disarmed);
+}
+
+TEST_CASE ("a later command replaces a disarm still waiting for the autopilot", "[state_machine][TC-MAV-011]")
+{
+    auto [mav, smm, sm] = make_sm ();
+
+    sm->FSSNewCommand (fss_cmd_disarm);
+    sm->FSSNewCommand (fss_cmd_hold);
+    REQUIRE (mav->last_mode == flight_mode_hold);
+
+    /* The answer to the replaced disarm settles nothing. */
+    REQUIRE_FALSE (sm->disarmResult (mav->last_disarm_request_id, DisarmResult::accepted).has_value ());
+    REQUIRE_FALSE (mav->disarmed);
+}
+
+TEST_CASE ("a disarm of an aircraft already disarmed is a noop", "[state_machine][TC-MAV-011]")
+{
+    auto [mav, smm, sm] = make_sm ();
+    sm->FSSNewCommand (fss_cmd_disarm);
+    sm->disarmResult (mav->last_disarm_request_id, DisarmResult::accepted);
+
+    /* ArduPilot accepts a disarm when already disarmed; the FMU's state does
+     * not move, so the ack is noop, as for any already-in-state command. */
+    sm->FSSNewCommand (fss_cmd_disarm);
+    auto res = sm->disarmResult (mav->last_disarm_request_id, DisarmResult::accepted);
+    REQUIRE (res.has_value ());
+    REQUIRE (res->outcome == fss_command_actioned);
+    REQUIRE_FALSE (res->transitioned);
+    REQUIRE (fss_command_ack_outcome_for (*res) == flight_safety_system::transport::command_ack_noop);
+}
+
+TEST_CASE ("an answer to an earlier disarm does not settle a later one", "[state_machine][TC-MAV-011]")
+{
+    auto [mav, smm, sm] = make_sm ();
+
+    sm->FSSNewCommand (fss_cmd_disarm);
+    const uint64_t first = mav->last_disarm_request_id;
+    sm->FSSNewCommand (fss_cmd_disarm);
+    REQUIRE (mav->last_disarm_request_id != first);
+
+    /* The first DISARM's answer, queued behind the second DISARM, is stale. */
+    REQUIRE_FALSE (sm->disarmResult (first, DisarmResult::refused).has_value ());
+    auto res = sm->disarmResult (mav->last_disarm_request_id, DisarmResult::accepted);
+    REQUIRE (res.has_value ());
+    REQUIRE (res->outcome == fss_command_actioned);
     REQUIRE (mav->disarmed);
+}
+
+TEST_CASE ("a disarm accepted after a latch engaged is still actioned", "[state_machine][TC-MAV-011]")
+{
+    auto [mav, smm, sm] = make_sm ();
+
+    sm->FSSNewCommand (fss_cmd_disarm);
+    latch_low_battery (sm);
+    REQUIRE (mav->last_mode == flight_mode_rtl);
+
+    /* The autopilot disarmed: that is what the operator must hear, even though
+     * the low-battery latch still holds the FMU's state. */
+    auto res = sm->disarmResult (mav->last_disarm_request_id, DisarmResult::accepted);
+    REQUIRE (res.has_value ());
+    REQUIRE (res->outcome == fss_command_actioned);
+}
+
+TEST_CASE ("a disarm superseded by a comms latch is not applied when the latch clears", "[state_machine][TC-MAV-011]")
+{
+    auto [mav, smm, sm] = make_sm ();
+    sm->FSSNewCommand (fss_cmd_hold);
+
+    sm->setMavCommsFailure (true);
+    auto res = sm->FSSNewCommand (fss_cmd_disarm);
+    REQUIRE (res.outcome == fss_command_superseded);
+    REQUIRE (res.superseding_state == fmu_state_failsafe);
+    REQUIRE (mav->disarm_requests == 0);
+
+    /* The operator was told the disarm did not happen, so it must not happen
+     * later behind their back: recovery returns to the hold. */
+    sm->setMavCommsFailure (false);
+    REQUIRE (mav->last_mode == flight_mode_hold);
+    REQUIRE (mav->disarm_calls == 0);
+    REQUIRE (mav->disarm_requests == 0);
 }
 
 TEST_CASE ("state_change_cb fires once per state change, not on no-op transitions", "[state_machine]")
@@ -1450,6 +1616,52 @@ TEST_CASE ("ack mapping: an already-in-state command is noop", "[command_ack][ma
     auto res = sm->FSSNewCommand (fss_cmd_hold);
     REQUIRE (fss_command_ack_outcome_for (res) == fsst::command_ack_noop);
     REQUIRE (fss_command_ack_reason_for (res) == fsst::supersede_none);
+}
+
+TEST_CASE ("disarm reply: only an ack for our ARM_DISARM answers it", "[mav][disarm][TC-MAV-011]")
+{
+    constexpr uint8_t own = 200;
+    REQUIRE (disarm_reply_from_ack (MAV_CMD_COMPONENT_ARM_DISARM, MAV_RESULT_ACCEPTED, own, own)
+             == DisarmResult::accepted);
+    REQUIRE (disarm_reply_from_ack (MAV_CMD_COMPONENT_ARM_DISARM, MAV_RESULT_FAILED, own, own)
+             == DisarmResult::refused);
+    REQUIRE (disarm_reply_from_ack (MAV_CMD_COMPONENT_ARM_DISARM, MAV_RESULT_DENIED, own, own)
+             == DisarmResult::refused);
+    REQUIRE (disarm_reply_from_ack (MAV_CMD_COMPONENT_ARM_DISARM, MAV_RESULT_TEMPORARILY_REJECTED, own, own)
+             == DisarmResult::refused);
+    /* A MAVLink 1 ack has no target and parses as 0. */
+    REQUIRE (disarm_reply_from_ack (MAV_CMD_COMPONENT_ARM_DISARM, MAV_RESULT_FAILED, 0, own) == DisarmResult::refused);
+    /* Not an answer: another GCS's disarm, another command, still in progress. */
+    REQUIRE_FALSE (disarm_reply_from_ack (MAV_CMD_COMPONENT_ARM_DISARM, MAV_RESULT_ACCEPTED, 255, own).has_value ());
+    REQUIRE_FALSE (disarm_reply_from_ack (MAV_CMD_DO_SET_MODE, MAV_RESULT_ACCEPTED, own, own).has_value ());
+    REQUIRE_FALSE (disarm_reply_from_ack (MAV_CMD_COMPONENT_ARM_DISARM, MAV_RESULT_IN_PROGRESS, own, own).has_value ());
+}
+
+TEST_CASE ("ack mapping: a refused disarm is rejected", "[command_ack][mapping][TC-MAV-011]")
+{
+    auto [mav, smm, sm] = make_sm ();
+
+    sm->FSSNewCommand (fss_cmd_disarm);
+    auto res = sm->disarmResult (mav->last_disarm_request_id, DisarmResult::refused);
+    REQUIRE (res.has_value ());
+    REQUIRE (fss_command_ack_outcome_for (*res) == fsst::command_ack_rejected);
+    REQUIRE (fss_command_ack_reason_for (*res) == fsst::supersede_none);
+}
+
+TEST_CASE ("ack mapping: a command replaced by a newer one carries the newer-command reason", "[command_ack][mapping]")
+{
+    FSSCommandResolution res;
+    res.outcome = fss_command_superseded;
+    res.newer_command = true;
+    REQUIRE (fss_command_ack_outcome_for (res) == fsst::command_ack_superseded);
+    REQUIRE (fss_command_ack_reason_for (res) == fsst::supersede_newer_command);
+}
+
+TEST_CASE ("ack mapping: a pending outcome never maps to a terminal ack", "[command_ack][mapping]")
+{
+    FSSCommandResolution res;
+    res.outcome = fss_command_pending;
+    REQUIRE (fss_command_ack_outcome_for (res) == fsst::command_ack_received);
 }
 
 TEST_CASE ("ack mapping: low-battery supersede carries the low-battery reason", "[command_ack][mapping]")
@@ -3737,6 +3949,75 @@ make_dispatcher (const std::string &asset_name = "test-asset", int lowbat_thresh
     return f;
 }
 } // namespace
+
+TEST_CASE ("EventDispatcher holds a disarm's ack until the autopilot answers", "[event_dispatcher][TC-MAV-011]")
+{
+    auto f = make_dispatcher ();
+    int responder_calls = 0;
+    fss_command_ack_responder ack = [&] (const FSSCommandResolution &) { responder_calls++; };
+
+    event disarm = FSSCommandEvent{ fss_cmd_disarm, {}, ack };
+    f.dispatcher->dispatch (disarm);
+    REQUIRE (f.fss->post_ack_calls == 0);
+
+    event refused = MavDisarmResult{ f.mav->last_disarm_request_id, DisarmResult::refused };
+    f.dispatcher->dispatch (refused);
+    REQUIRE (f.fss->post_ack_calls == 1);
+    REQUIRE (f.fss->posted_acks.back ().outcome == fss_command_rejected);
+
+    /* A second answer finds nothing waiting and posts nothing. */
+    f.dispatcher->dispatch (refused);
+    REQUIRE (f.fss->post_ack_calls == 1);
+}
+
+TEST_CASE ("EventDispatcher acks a waiting disarm superseded when a later command replaces it",
+           "[event_dispatcher][TC-MAV-011]")
+{
+    auto f = make_dispatcher ();
+    fss_command_ack_responder ack = [] (const FSSCommandResolution &) {};
+
+    event disarm = FSSCommandEvent{ fss_cmd_disarm, {}, ack };
+    f.dispatcher->dispatch (disarm);
+    event hold = FSSCommandEvent{ fss_cmd_hold, {}, ack };
+    f.dispatcher->dispatch (hold);
+
+    /* The disarm superseded by the newer command, then the hold actioned. */
+    REQUIRE (f.fss->post_ack_calls == 2);
+    REQUIRE (f.fss->posted_acks[0].outcome == fss_command_superseded);
+    REQUIRE (f.fss->posted_acks[0].newer_command);
+    REQUIRE (f.fss->posted_acks[1].outcome == fss_command_actioned);
+
+    /* The replaced disarm's late acceptance is ignored. */
+    event accepted = MavDisarmResult{ f.mav->last_disarm_request_id, DisarmResult::accepted };
+    f.dispatcher->dispatch (accepted);
+    REQUIRE (f.fss->post_ack_calls == 2);
+    REQUIRE_FALSE (f.mav->disarmed);
+}
+
+TEST_CASE ("EventDispatcher replaces a waiting disarm with a repeat one", "[event_dispatcher][TC-MAV-011]")
+{
+    auto f = make_dispatcher ();
+    fss_command_ack_responder ack = [] (const FSSCommandResolution &) {};
+
+    event disarm = FSSCommandEvent{ fss_cmd_disarm, {}, ack };
+    f.dispatcher->dispatch (disarm);
+    const uint64_t first = f.mav->last_disarm_request_id;
+    f.dispatcher->dispatch (disarm);
+
+    /* The first is acked superseded by the newer command; the second waits. */
+    REQUIRE (f.fss->post_ack_calls == 1);
+    REQUIRE (f.fss->posted_acks[0].outcome == fss_command_superseded);
+    REQUIRE (f.fss->posted_acks[0].newer_command);
+
+    event stale = MavDisarmResult{ first, DisarmResult::refused };
+    f.dispatcher->dispatch (stale);
+    REQUIRE (f.fss->post_ack_calls == 1);
+
+    event accepted = MavDisarmResult{ f.mav->last_disarm_request_id, DisarmResult::accepted };
+    f.dispatcher->dispatch (accepted);
+    REQUIRE (f.fss->post_ack_calls == 2);
+    REQUIRE (f.fss->posted_acks[1].outcome == fss_command_actioned);
+}
 
 TEST_CASE ("EventDispatcher gates SmmLoadSearch on isSearching()", "[event_dispatcher]")
 {

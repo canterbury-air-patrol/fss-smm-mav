@@ -33,9 +33,9 @@ cap-fmu events, even though their lifetime is the library's concern, not ours.
 |---|---|---|
 | `App::main_lock` + `main_cv` | `App::event_queue` | Event loop (consumer), every callback that calls `enqueue_event` (producers: MAV recv/heartbeat threads, FSS recv threads, SMM worker via its callbacks, FSS send worker, signal waiter, FSS reconnector). |
 | `App::reconnect_lock` + `reconnect_cv` | Only the reconnector's own wait timer, and publication of the `running` flag its wait predicate reads | FSS reconnector thread, woken early by the signal waiter. |
-| `FMUStateMachine::lock` | `fss_command`, `smm_command`, `fss_command_target`, `low_battery`, `low_battery_count`, `terminated`, `altitude_breach`, `altitude_breach_count`, `altitude_clear_count`, `current_state`, `fss_comms_lost`, `mav_comms_lost` | Event loop only (`assert_event_loop_thread()` enforces this in debug builds) — see "Single-event-loop-thread invariant" below. |
+| `FMUStateMachine::lock` | `fss_command`, `smm_command`, `fss_command_target`, `low_battery`, `low_battery_count`, `terminated`, `disarm_request`, `altitude_breach`, `altitude_breach_count`, `altitude_clear_count`, `current_state`, `fss_comms_lost`, `mav_comms_lost` | Event loop only (`assert_event_loop_thread()` enforces this in debug builds) — see "Single-event-loop-thread invariant" below. |
 | `mav_connection::send_lock` | The socket fd's lifetime (open/close) and the per-channel MAVLink pack/transmit state (the generated `*_pack_chan()` calls mutate global per-channel sequence/status, so packing and sending must be serialised) | Any thread that sends: event loop (via `MAV`/`IMAV` action methods), MAV heartbeat thread, MAV recv thread (mission handshake replies, ADS-B rebroadcast). |
-| `mav_connection::state_lock` | `last_position`, `search`, `search_loaded`, `search_loading`, `goto_active`, `goto_position`, `goto_ack_pending`, `pending_mode_command`, `retry_count`, `last_tried` | MAV recv thread (parses inbound MAVLink and updates upload/search state), event loop (issues commands, and dials once via `start()` → `connect_to_mav()`, which resets `retry_count` and stamps `last_tried`), FSS reconnector (`attemptReconnect`, and the dials it drives). |
+| `mav_connection::state_lock` | `last_position`, `search`, `search_loaded`, `search_loading`, `goto_active`, `goto_position`, `goto_ack_pending`, `disarm_reply_pending`, `disarm_reply_deadline_ms`, `disarm_request_id`, `pending_mode_command`, `retry_count`, `last_tried` | MAV recv thread (parses inbound MAVLink and updates upload/search state, and settles an operator DISARM from its COMMAND_ACK), MAV heartbeat thread (settles an unanswered DISARM at its deadline), event loop (issues commands, and dials once via `start()` → `connect_to_mav()`, which resets `retry_count` and stamps `last_tried`), FSS reconnector (`attemptReconnect`, and the dials it drives). |
 | `mav_connection::heartbeat_mutex` + `heartbeat_cv` | Only the heartbeat loop's own 1-second wait timer, and publication of the `stopping` flag its wait predicate reads | MAV heartbeat thread, woken early by `stopping`. |
 | `mav_systems::lock` | `mav_systems::systems` (the per-sysid `mav_sys` list, and through it each system's component list) | MAV recv thread, which is the only one that grows the list (`findSystem`'s find-or-create, from `processMavLinkMsg`) and which also walks it to re-arm the setup latches on a detected autopilot restart (`resetAllSetup()`); FSS reconnector thread, which walks it the same way from `disconnect_from_mav()`; the event-loop command paths read it via `findExistingSystem()`, which never mutates, so dispatching a command cannot race a concurrent recv-thread insertion. Each `mav_sys`'s own published state (`autopilot_type`, `flight_mode`, `setup`, `failsafe_checked`, `failsafe_checked_type`) is atomic and read without this lock once the `shared_ptr` is in hand. |
 | `SMM::queue_lock` + `queue_cv` | `SMM::task_queue`, `SMM::worker_running` (the shutdown flag the `queue_cv` predicate reads) | SMM worker (consumer); event loop and FSS reconnector (producers, via the public methods that call `enqueue`); the destructor clears `worker_running`. |
@@ -131,9 +131,13 @@ then does it take `state_lock` to drop the loaded-mission belief.
 closed, for the same reason — `mav_systems::lock` never nests with either.
 
 Cross-object calls follow the same rule at a coarser grain: `FMUStateMachine`
-calls into `IMAV`/`ISMM` (`actionState()`) *before* taking `this->lock`, never
-while holding it (`setMavCommsFailure()` and `reassertState()` both read
-`current_state` under the lock, release it, and only then action); `SMM::retryPendingSearch()`
+calls into `IMAV`/`ISMM` (`actionState()`, and `requestDisarm()` for an
+operator DISARM) *before* taking `this->lock`, never while holding it
+(`setMavCommsFailure()` and `reassertState()` both read `current_state` under
+the lock, release it, and only then action). The autopilot's answer to that
+DISARM comes back through `mav_connection`'s `disarm_result_cb`, which fires
+from the MAV recv thread (its COMMAND_ACK) or the MAV heartbeat thread (the
+reply deadline), with no lock held, and only enqueues an event; `SMM::retryPendingSearch()`
 reads `MAV::getCurrentPosition()` (which takes `mav_connection::state_lock`
 internally) before calling `SMM::enqueue()` (which takes `SMM::queue_lock`),
 never both at once.

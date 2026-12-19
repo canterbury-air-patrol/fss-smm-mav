@@ -28,6 +28,19 @@ struct MavAutopilotRestart
 {
 };
 
+/* The autopilot's answer to an operator DISARM sent by IMAV::requestDisarm(),
+ * from the MAV recv thread (its COMMAND_ACK) or the heartbeat thread (no reply
+ * by the deadline). The state machine decides from it whether the DISARM took
+ * effect, and the event loop acks the waiting command accordingly. */
+struct MavDisarmResult
+{
+    /* The id IMAV::requestDisarm() returned for the DISARM this answers, so an
+     * answer still queued behind a newer DISARM cannot be taken for the newer
+     * one's. */
+    uint64_t request_id{ 0 };
+    DisarmResult result{ DisarmResult::no_reply };
+};
+
 /* An action produced by the SMM worker thread, fed back through the event queue
  * so it is applied on the event-loop thread. SmmLoadSearch is only applied while
  * the FMU is still searching or waiting for tasking, so a stale action that
@@ -66,6 +79,6 @@ struct FSSCommandEvent
     fss_command_ack_responder ack;
 };
 
-using event
-    = std::variant<FSSCommandEvent, FSSCommsStatus, MavCommsStatus, MavAutopilotRestart, SMMSettings, PositionData,
-                   BatteryData, ReachedPoint, OtherAircraftReport, SmmLoadSearch, SmmRtl, SmmOperatorCommand, Nudge>;
+using event = std::variant<FSSCommandEvent, FSSCommsStatus, MavCommsStatus, MavAutopilotRestart, MavDisarmResult,
+                           SMMSettings, PositionData, BatteryData, ReachedPoint, OtherAircraftReport, SmmLoadSearch,
+                           SmmRtl, SmmOperatorCommand, Nudge>;
