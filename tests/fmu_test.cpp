@@ -1414,6 +1414,24 @@ TEST_CASE ("a disarm accepted after a latch engaged is still actioned", "[state_
     auto res = sm->disarmResult (mav->last_disarm_request_id, DisarmResult::accepted);
     REQUIRE (res.has_value ());
     REQUIRE (res->outcome == fss_command_actioned);
+    REQUIRE (res->transitioned);
+    REQUIRE (fss_command_ack_outcome_for (*res) == flight_safety_system::transport::command_ack_actioned);
+}
+
+TEST_CASE ("a repeat disarm accepted after a latch engaged is still a noop", "[state_machine][TC-MAV-011]")
+{
+    auto [mav, smm, sm] = make_sm ();
+    sm->FSSNewCommand (fss_cmd_disarm);
+    sm->disarmResult (mav->last_disarm_request_id, DisarmResult::accepted);
+
+    /* Already disarmed when sent; the latch moves the FMU's state but the
+     * aircraft never armed, so the accept changes nothing. */
+    sm->FSSNewCommand (fss_cmd_disarm);
+    latch_low_battery (sm);
+    auto res = sm->disarmResult (mav->last_disarm_request_id, DisarmResult::accepted);
+    REQUIRE (res.has_value ());
+    REQUIRE (res->outcome == fss_command_actioned);
+    REQUIRE (fss_command_ack_outcome_for (*res) == flight_safety_system::transport::command_ack_noop);
 }
 
 TEST_CASE ("a disarm superseded by a comms latch is not applied when the latch clears", "[state_machine][TC-MAV-011]")

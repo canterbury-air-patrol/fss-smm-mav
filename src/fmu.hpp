@@ -133,6 +133,11 @@ class FMUStateMachine
      * accepts it: ArduPilot refuses an unforced disarm in flight, and the state
      * machine must not claim a disarm the aircraft never made. */
     std::optional<uint64_t> disarm_request{};
+    /* Whether the FMU was already in fmu_state_disarmed when disarm_request was
+     * sent: an accepted DISARM of an aircraft already disarmed is a noop. Taken
+     * at sending, since a latch that engages during the wait moves
+     * current_state away from disarmed without the aircraft arming. */
+    bool disarm_request_was_disarmed{ false };
     /* Starts ENGAGED, unlike mav_comms_lost: "we have never heard from FSS" is
      * the same thing as "we have lost FSS", so the comms-loss failsafe is armed
      * from construction and only a real fss_comms_okay report clears it. The
@@ -200,9 +205,11 @@ class FMUStateMachine
     /* The autopilot's answer to the DISARM sent by FSSNewCommand(), with the
      * IMAV request id it answers. Returns the DISARM's resolution, or nullopt
      * when that DISARM is no longer waiting (a later command replaced it, or
-     * the answer is a duplicate). Accepted: the FMU enters fmu_state_disarmed
-     * and the DISARM is actioned (noop if it was already disarmed). Refused or
-     * no reply: no state change, and the DISARM is rejected. */
+     * the answer is a duplicate). Accepted: the DISARM becomes the command in
+     * effect, so the FMU enters fmu_state_disarmed unless a latch that engaged
+     * during the wait holds it, and the DISARM is actioned either way (noop if
+     * the FMU was already disarmed when it was sent). Refused or no reply: no
+     * state change, and the DISARM is rejected. */
     auto disarmResult (uint64_t request_id, DisarmResult result) -> std::optional<FSSCommandResolution>;
     void SMMNewCommand (SMMCommand cmd);
     /* Report the latest battery reading's low/not-low state. Called for *every*

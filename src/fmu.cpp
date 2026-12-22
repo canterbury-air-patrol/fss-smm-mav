@@ -306,6 +306,7 @@ FMUStateMachine::requestDisarm () -> FSSCommandResolution
     {
         std::lock_guard<std::mutex> lk (this->lock);
         this->disarm_request = request_id;
+        this->disarm_request_was_disarmed = this->current_state == fmu_state_disarmed;
     }
     res.outcome = fss_command_pending;
     return res;
@@ -336,11 +337,15 @@ FMUStateMachine::disarmResult (uint64_t request_id, DisarmResult result) -> std:
          * and that is what the operator needs to hear. A latch that engaged
          * while the answer was in flight still holds current_state, but an
          * aircraft that has disarmed is on the ground; nothing it would do
-         * undoes that. transitioned reports whether the FMU's state moved, so
-         * a DISARM of an aircraft already disarmed (ArduPilot accepts it) is a
-         * noop, as any other already-in-state command is. */
+         * undoes that. So transitioned is not whether the FMU's state moved
+         * (under a latch it does not, and FSS would be told noop) but whether
+         * the aircraft did: only a DISARM of an aircraft already disarmed
+         * (ArduPilot accepts it) is a noop, as any other already-in-state
+         * command is. Judged by the FMU's state when the DISARM was sent: a
+         * latch engaging during the wait moves current_state off disarmed
+         * without the aircraft arming. */
         res.outcome = fss_command_actioned;
-        res.transitioned = changed_to.has_value ();
+        res.transitioned = !this->disarm_request_was_disarmed;
     }
     if (changed_to)
     {
