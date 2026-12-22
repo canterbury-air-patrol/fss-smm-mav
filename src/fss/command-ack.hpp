@@ -10,7 +10,9 @@
  * testable without the SSL transport. */
 
 /* Map a resolved FSS command to the ack outcome FSS expects:
- *   - actioned: the command caused a real transition to the commanded state.
+ *   - actioned: the command moved the aircraft to a new state (for an accepted
+ *               DISARM, the aircraft disarmed even if a latch holds the FMU's
+ *               own state).
  *   - noop:     the command resolved to the state already current (nothing
  *               transitioned) — distinct from actioned so the operator is not
  *               shown a phantom transition.
