@@ -186,13 +186,25 @@ class MavLoopbackServer
     /* Send a HEARTBEAT as if from `sysid` (the autopilot, sysid 1, by default),
      * so the FMU records a fresh last_heartbeat_ts and the heartbeat loop
      * reports the link up. A non-default sysid stands in for another vehicle or
-     * GCS sharing the link. */
+     * GCS sharing the link. base_mode 0 reports the aircraft disarmed; pass
+     * MAV_MODE_FLAG_SAFETY_ARMED for an armed one. */
     void
-    sendHeartbeat (uint8_t type = MAV_TYPE_QUADROTOR, uint8_t sysid = 1)
+    sendHeartbeat (uint8_t type = MAV_TYPE_QUADROTOR, uint8_t sysid = 1, uint8_t base_mode = 0)
     {
         mavlink_message_t msg;
-        mavlink_msg_heartbeat_pack_chan (sysid, 1, autopilot_tx_channel, &msg, type, MAV_AUTOPILOT_ARDUPILOTMEGA, 0, 0,
-                                         MAV_STATE_ACTIVE);
+        mavlink_msg_heartbeat_pack_chan (sysid, 1, autopilot_tx_channel, &msg, type, MAV_AUTOPILOT_ARDUPILOTMEGA,
+                                         base_mode, 0, MAV_STATE_ACTIVE);
+        sendMsg (msg);
+    }
+
+    /* Send a HEARTBEAT from a non-autopilot component on the autopilot's
+     * system (a gimbal): MAV_AUTOPILOT_INVALID and no armed flag. */
+    void
+    sendGimbalHeartbeat ()
+    {
+        mavlink_message_t msg;
+        mavlink_msg_heartbeat_pack_chan (1, MAV_COMP_ID_GIMBAL, autopilot_tx_channel, &msg, MAV_TYPE_GIMBAL,
+                                         MAV_AUTOPILOT_INVALID, 0, 0, MAV_STATE_ACTIVE);
         sendMsg (msg);
     }
 
@@ -825,7 +837,7 @@ class ReachedRecorder
  * by every test that needs the link up before doing anything else, so this
  * race fix lives in one place. */
 auto
-waitForColdStartThenUp (MavLoopbackServer &server, CommsRecorder &recorder) -> bool
+waitForColdStartThenUp (MavLoopbackServer &server, CommsRecorder &recorder, uint8_t base_mode = 0) -> bool
 {
     if (!MavLoopbackServer::waitFor ([&] () { return recorder.lastStatus () == MavCommsStatus::failure; }, io_timeout))
     {
@@ -834,7 +846,7 @@ waitForColdStartThenUp (MavLoopbackServer &server, CommsRecorder &recorder) -> b
     return MavLoopbackServer::waitFor (
         [&] ()
         {
-            server.sendHeartbeat ();
+            server.sendHeartbeat (MAV_TYPE_QUADROTOR, 1, base_mode);
             return recorder.lastStatus () == MavCommsStatus::ok;
         },
         io_timeout);
@@ -998,7 +1010,8 @@ TEST_CASE ("an operator disarm is sent unforced and the autopilot's refusal is r
     REQUIRE (recorder.snapshot ().size () == 1);
 }
 
-TEST_CASE ("an operator disarm the autopilot accepts is reported accepted", "[mav_io][TC-MAV-011]")
+TEST_CASE ("an operator disarm is reported accepted once the autopilot's heartbeat shows it disarmed",
+           "[mav_io][TC-MAV-011]")
 {
     reset_mav_parser ();
     MavLoopbackServer server;
@@ -1009,9 +1022,52 @@ TEST_CASE ("an operator disarm the autopilot accepts is reported accepted", "[ma
     REQUIRE (conn.requestDisarm ().has_value ());
     mavlink_message_t msg;
     REQUIRE (recv_disarm (server, msg));
+    /* The ACCEPTED ack alone, and a heartbeat still armed, settle nothing. */
     server.sendCommandAck (MAV_CMD_COMPONENT_ARM_DISARM, MAV_RESULT_ACCEPTED);
+    server.sendHeartbeat (MAV_TYPE_QUADROTOR, 1, MAV_MODE_FLAG_SAFETY_ARMED);
+    std::this_thread::sleep_for (std::chrono::milliseconds (300));
+    REQUIRE (recorder.snapshot ().empty ());
+
+    server.sendHeartbeat ();
     REQUIRE (MavLoopbackServer::waitFor ([&] () { return !recorder.snapshot ().empty (); }, io_timeout));
     REQUIRE (recorder.snapshot () == std::vector<DisarmResult>{ DisarmResult::accepted });
+}
+
+TEST_CASE ("a disarm whose ack is lost is still reported accepted from the heartbeat", "[mav_io][TC-MAV-011]")
+{
+    reset_mav_parser ();
+    MavLoopbackServer server;
+    DisarmRecorder recorder;
+    mav_connection conn ("127.0.0.1", server.port (), answered_disarm_params, test_logger);
+    start_for_disarm (conn, server, recorder);
+
+    REQUIRE (conn.requestDisarm ().has_value ());
+    mavlink_message_t msg;
+    REQUIRE (recv_disarm (server, msg));
+    server.sendHeartbeat ();
+    REQUIRE (MavLoopbackServer::waitFor ([&] () { return !recorder.snapshot ().empty (); }, io_timeout));
+    REQUIRE (recorder.snapshot () == std::vector<DisarmResult>{ DisarmResult::accepted });
+}
+
+TEST_CASE ("a targetless accepted ack with the aircraft still armed reports no reply", "[mav_io][TC-MAV-011]")
+{
+    reset_mav_parser ();
+    MavLoopbackServer server;
+    DisarmRecorder recorder;
+    mav_connection conn ("127.0.0.1", server.port (), test_mav_params, test_logger);
+    start_for_disarm (conn, server, recorder);
+
+    REQUIRE (conn.requestDisarm ().has_value ());
+    mavlink_message_t msg;
+    REQUIRE (recv_disarm (server, msg));
+    /* Older firmware's ack for some ground station's ARM/DISARM: target 0, so
+     * it could be ours or not. The autopilot's heartbeat says the aircraft is
+     * armed; a gimbal's heartbeat, with no armed flag, says nothing about it. */
+    server.sendCommandAck (MAV_CMD_COMPONENT_ARM_DISARM, MAV_RESULT_ACCEPTED, 0);
+    server.sendHeartbeat (MAV_TYPE_QUADROTOR, 1, MAV_MODE_FLAG_SAFETY_ARMED);
+    server.sendGimbalHeartbeat ();
+    REQUIRE (MavLoopbackServer::waitFor ([&] () { return !recorder.snapshot ().empty (); }, io_timeout));
+    REQUIRE (recorder.snapshot () == std::vector<DisarmResult>{ DisarmResult::no_reply });
 }
 
 TEST_CASE ("an ack for another ground station's disarm does not settle ours, and silence reports no reply",
@@ -1047,8 +1103,10 @@ TEST_CASE ("an ack from a system other than the autopilot does not settle a disa
     REQUIRE (conn.requestDisarm ().has_value ());
     mavlink_message_t msg;
     REQUIRE (recv_disarm (server, msg));
-    /* Right command, addressed to us, but from sysid 2: not our autopilot. */
+    /* Right command, addressed to us, but from sysid 2: not our autopilot. Nor
+     * is a disarmed heartbeat from sysid 2. */
     server.sendCommandAck (MAV_CMD_COMPONENT_ARM_DISARM, MAV_RESULT_ACCEPTED, 200, 2);
+    server.sendHeartbeat (MAV_TYPE_QUADROTOR, 2);
     server.sendCommandAck (MAV_CMD_COMPONENT_ARM_DISARM, MAV_RESULT_FAILED);
     REQUIRE (MavLoopbackServer::waitFor ([&] () { return !recorder.snapshot ().empty (); }, io_timeout));
     REQUIRE (recorder.snapshot () == std::vector<DisarmResult>{ DisarmResult::refused });
@@ -1069,7 +1127,7 @@ TEST_CASE ("a repeat disarm takes a new id and its answer carries it", "[mav_io]
     REQUIRE (*first != *second);
     mavlink_message_t msg;
     REQUIRE (recv_disarm (server, msg));
-    server.sendCommandAck (MAV_CMD_COMPONENT_ARM_DISARM, MAV_RESULT_ACCEPTED);
+    server.sendHeartbeat ();
     REQUIRE (MavLoopbackServer::waitFor ([&] () { return !recorder.snapshot ().empty (); }, io_timeout));
     REQUIRE (recorder.idsSnapshot () == std::vector<uint64_t>{ *second });
 }
@@ -1083,7 +1141,7 @@ TEST_CASE ("a disarm the autopilot refuses leaves a goto upload in progress to f
     mav_connection conn ("127.0.0.1", server.port (), answered_disarm_params, test_logger);
     conn.registerMavCommsStatusCB ([&comms] (MavCommsStatus status) { comms.record (status); });
     start_for_disarm (conn, server, recorder);
-    REQUIRE (waitForColdStartThenUp (server, comms));
+    REQUIRE (waitForColdStartThenUp (server, comms, MAV_MODE_FLAG_SAFETY_ARMED));
 
     conn.commandGoto (Point (-43.5, 172.6));
     mavlink_message_t msg;

@@ -381,6 +381,7 @@ mav_connection::requestDisarm () -> std::optional<uint64_t>
         std::lock_guard<std::mutex> lk{ this->state_lock };
         this->disarm_reply_pending = true;
         this->disarm_reply_deadline_ms = no_disarm_deadline;
+        this->disarm_accept_acked = false;
         request_id = ++this->disarm_request_id;
     }
     const bool sent = this->sendUnforcedDisarm ();
@@ -397,8 +398,10 @@ mav_connection::requestDisarm () -> std::optional<uint64_t>
         }
         return request_id;
     }
-    /* Never sent, so no answer is coming and none is reported: the caller
-     * learns of the failure from the return value instead. */
+    /* Never sent: the caller learns of the failure from the return value. A
+     * heartbeat showing the aircraft already disarmed may have settled it
+     * meanwhile and reported accepted under request_id; the state machine never
+     * stored that id, so it discards the report. */
     if (still_waiting)
     {
         this->disarm_reply_pending = false;
@@ -426,6 +429,7 @@ void
 mav_connection::checkDisarmReplyDeadline (uint64_t now_ms)
 {
     uint64_t request_id;
+    bool accept_acked;
     {
         std::lock_guard<std::mutex> lk{ this->state_lock };
         if (!this->disarm_reply_pending || now_ms < this->disarm_reply_deadline_ms)
@@ -434,10 +438,24 @@ mav_connection::checkDisarmReplyDeadline (uint64_t now_ms)
         }
         this->disarm_reply_pending = false;
         request_id = this->disarm_request_id;
+        accept_acked = this->disarm_accept_acked;
     }
-    this->logger.log (LogLevel::warning, "No reply from the autopilot to DISARM within "
-                                             + std::to_string (this->disarm_reply_timeout_ms) + " ms");
+    const std::string window = std::to_string (this->disarm_reply_timeout_ms) + " ms";
+    this->logger.log (
+        LogLevel::warning,
+        accept_acked ? "The autopilot acked DISARM accepted but its heartbeat still showed it armed after " + window
+                     : "No reply from the autopilot to DISARM within " + window);
     this->reportDisarmResult (request_id, DisarmResult::no_reply);
+}
+
+void
+mav_connection::noteDisarmAcceptAcked ()
+{
+    std::lock_guard<std::mutex> lk{ this->state_lock };
+    if (this->disarm_reply_pending)
+    {
+        this->disarm_accept_acked = true;
+    }
 }
 
 void
@@ -1031,6 +1049,18 @@ mav_connection::processMavLinkMsg (mavlink_message_t *msg, mavlink_status_t *sta
             uint8_t autopilot_type = mavlink_msg_heartbeat_get_type (msg);
             sys->setAutoPilotMode (autopilot_type);
             sys->setFlightMode (mavlink_msg_heartbeat_get_custom_mode (msg));
+            /* The autopilot's armed state is what an operator DISARM's answer
+             * rests on: disarmed while one is outstanding means it took effect
+             * (or the aircraft was already disarmed, which ArduPilot accepts
+             * too), whatever became of the ack. Only the flight controller's
+             * own heartbeat counts: a gimbal or companion computer sharing the
+             * autopilot's system id also heartbeats, with no armed flag and
+             * MAV_AUTOPILOT_INVALID. */
+            if (mavlink_msg_heartbeat_get_autopilot (msg) != MAV_AUTOPILOT_INVALID
+                && (mavlink_msg_heartbeat_get_base_mode (msg) & MAV_MODE_FLAG_SAFETY_ARMED) == 0)
+            {
+                this->settleDisarmRequest (DisarmResult::accepted);
+            }
             this->last_heartbeat_ts.store (current_timestamp_ms ());
             this->replayPendingMode (autopilot_type);
             if (!sys->checkedFailsafeFor (autopilot_type))
@@ -1190,9 +1220,18 @@ mav_connection::processMavLinkMsg (mavlink_message_t *msg, mavlink_status_t *sta
             mavlink_command_ack_t ack;
             mavlink_msg_command_ack_decode (msg, &ack);
             auto reply = disarm_reply_from_ack (ack, SYS_ID, COMP_ID);
-            if (reply.has_value ())
+            /* A refusal settles it. An ACCEPTED ack does not: the next
+             * heartbeat showing the aircraft disarmed does (see the HEARTBEAT
+             * case), so an ack that cannot be attributed to us (older firmware
+             * sends targetless acks) can never report a disarm that did not
+             * happen. */
+            if (reply == DisarmResult::refused)
             {
                 this->settleDisarmRequest (*reply);
+            }
+            else if (reply == DisarmResult::accepted)
+            {
+                this->noteDisarmAcceptAcked ();
             }
         }
         break;
