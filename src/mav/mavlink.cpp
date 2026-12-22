@@ -1187,9 +1187,9 @@ mav_connection::processMavLinkMsg (mavlink_message_t *msg, mavlink_status_t *sta
             {
                 break;
             }
-            auto reply = disarm_reply_from_ack (mavlink_msg_command_ack_get_command (msg),
-                                                mavlink_msg_command_ack_get_result (msg),
-                                                mavlink_msg_command_ack_get_target_system (msg), SYS_ID);
+            mavlink_command_ack_t ack;
+            mavlink_msg_command_ack_decode (msg, &ack);
+            auto reply = disarm_reply_from_ack (ack, SYS_ID, COMP_ID);
             if (reply.has_value ())
             {
                 this->settleDisarmRequest (*reply);
