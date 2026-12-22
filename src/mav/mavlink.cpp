@@ -380,17 +380,29 @@ mav_connection::requestDisarm () -> std::optional<uint64_t>
     {
         std::lock_guard<std::mutex> lk{ this->state_lock };
         this->disarm_reply_pending = true;
-        this->disarm_reply_deadline_ms = current_timestamp_ms () + this->disarm_reply_timeout_ms;
+        this->disarm_reply_deadline_ms = no_disarm_deadline;
         request_id = ++this->disarm_request_id;
     }
-    if (this->sendUnforcedDisarm ())
+    const bool sent = this->sendUnforcedDisarm ();
+    std::lock_guard<std::mutex> lk{ this->state_lock };
+    /* A reply may already have settled it while the send returned; then there
+     * is nothing left to time out. */
+    const bool still_waiting = this->disarm_reply_pending && this->disarm_request_id == request_id;
+    if (sent)
     {
+        if (still_waiting)
+        {
+            /* The reply window opens once the request is on the wire. */
+            this->disarm_reply_deadline_ms = current_timestamp_ms () + this->disarm_reply_timeout_ms;
+        }
         return request_id;
     }
     /* Never sent, so no answer is coming and none is reported: the caller
      * learns of the failure from the return value instead. */
-    std::lock_guard<std::mutex> lk{ this->state_lock };
-    this->disarm_reply_pending = false;
+    if (still_waiting)
+    {
+        this->disarm_reply_pending = false;
+    }
     return std::nullopt;
 }
 
@@ -407,25 +419,33 @@ mav_connection::settleDisarmRequest (DisarmResult result)
         this->disarm_reply_pending = false;
         request_id = this->disarm_request_id;
     }
-    if (this->disarm_result_cb)
-    {
-        this->disarm_result_cb (request_id, result);
-    }
+    this->reportDisarmResult (request_id, result);
 }
 
 void
 mav_connection::checkDisarmReplyDeadline (uint64_t now_ms)
 {
-    bool overdue;
+    uint64_t request_id;
     {
         std::lock_guard<std::mutex> lk{ this->state_lock };
-        overdue = this->disarm_reply_pending && now_ms >= this->disarm_reply_deadline_ms;
+        if (!this->disarm_reply_pending || now_ms < this->disarm_reply_deadline_ms)
+        {
+            return;
+        }
+        this->disarm_reply_pending = false;
+        request_id = this->disarm_request_id;
     }
-    if (overdue)
+    this->logger.log (LogLevel::warning, "No reply from the autopilot to DISARM within "
+                                             + std::to_string (this->disarm_reply_timeout_ms) + " ms");
+    this->reportDisarmResult (request_id, DisarmResult::no_reply);
+}
+
+void
+mav_connection::reportDisarmResult (uint64_t request_id, DisarmResult result)
+{
+    if (this->disarm_result_cb)
     {
-        this->logger.log (LogLevel::warning, "No reply from the autopilot to DISARM within "
-                                                 + std::to_string (this->disarm_reply_timeout_ms) + " ms");
-        this->settleDisarmRequest (DisarmResult::no_reply);
+        this->disarm_result_cb (request_id, result);
     }
 }
 
