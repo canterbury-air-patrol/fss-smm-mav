@@ -1636,23 +1636,41 @@ TEST_CASE ("ack mapping: an already-in-state command is noop", "[command_ack][ma
     REQUIRE (fss_command_ack_reason_for (res) == fsst::supersede_none);
 }
 
+namespace
+{
+auto
+arm_disarm_ack (uint8_t result, uint8_t target_system, uint8_t target_component,
+                uint16_t command = MAV_CMD_COMPONENT_ARM_DISARM) -> mavlink_command_ack_t
+{
+    mavlink_command_ack_t ack{};
+    ack.command = command;
+    ack.result = result;
+    ack.target_system = target_system;
+    ack.target_component = target_component;
+    return ack;
+}
+} // namespace
+
 TEST_CASE ("disarm reply: only an ack for our ARM_DISARM answers it", "[mav][disarm][TC-MAV-011]")
 {
     constexpr uint8_t own = 200;
-    REQUIRE (disarm_reply_from_ack (MAV_CMD_COMPONENT_ARM_DISARM, MAV_RESULT_ACCEPTED, own, own)
+    constexpr uint8_t comp = 1;
+    REQUIRE (disarm_reply_from_ack (arm_disarm_ack (MAV_RESULT_ACCEPTED, own, comp), own, comp)
              == DisarmResult::accepted);
-    REQUIRE (disarm_reply_from_ack (MAV_CMD_COMPONENT_ARM_DISARM, MAV_RESULT_FAILED, own, own)
-             == DisarmResult::refused);
-    REQUIRE (disarm_reply_from_ack (MAV_CMD_COMPONENT_ARM_DISARM, MAV_RESULT_DENIED, own, own)
-             == DisarmResult::refused);
-    REQUIRE (disarm_reply_from_ack (MAV_CMD_COMPONENT_ARM_DISARM, MAV_RESULT_TEMPORARILY_REJECTED, own, own)
+    REQUIRE (disarm_reply_from_ack (arm_disarm_ack (MAV_RESULT_FAILED, own, comp), own, comp) == DisarmResult::refused);
+    REQUIRE (disarm_reply_from_ack (arm_disarm_ack (MAV_RESULT_DENIED, own, comp), own, comp) == DisarmResult::refused);
+    REQUIRE (disarm_reply_from_ack (arm_disarm_ack (MAV_RESULT_TEMPORARILY_REJECTED, own, comp), own, comp)
              == DisarmResult::refused);
     /* A MAVLink 1 ack has no target and parses as 0. */
-    REQUIRE (disarm_reply_from_ack (MAV_CMD_COMPONENT_ARM_DISARM, MAV_RESULT_FAILED, 0, own) == DisarmResult::refused);
-    /* Not an answer: another GCS's disarm, another command, still in progress. */
-    REQUIRE_FALSE (disarm_reply_from_ack (MAV_CMD_COMPONENT_ARM_DISARM, MAV_RESULT_ACCEPTED, 255, own).has_value ());
-    REQUIRE_FALSE (disarm_reply_from_ack (MAV_CMD_DO_SET_MODE, MAV_RESULT_ACCEPTED, own, own).has_value ());
-    REQUIRE_FALSE (disarm_reply_from_ack (MAV_CMD_COMPONENT_ARM_DISARM, MAV_RESULT_IN_PROGRESS, own, own).has_value ());
+    REQUIRE (disarm_reply_from_ack (arm_disarm_ack (MAV_RESULT_FAILED, 0, 0), own, comp) == DisarmResult::refused);
+    /* Not an answer: another GCS's disarm, another component of our system,
+     * another command, still in progress. */
+    REQUIRE_FALSE (disarm_reply_from_ack (arm_disarm_ack (MAV_RESULT_ACCEPTED, 255, comp), own, comp).has_value ());
+    REQUIRE_FALSE (disarm_reply_from_ack (arm_disarm_ack (MAV_RESULT_ACCEPTED, own, 2), own, comp).has_value ());
+    REQUIRE_FALSE (
+        disarm_reply_from_ack (arm_disarm_ack (MAV_RESULT_ACCEPTED, own, comp, MAV_CMD_DO_SET_MODE), own, comp)
+            .has_value ());
+    REQUIRE_FALSE (disarm_reply_from_ack (arm_disarm_ack (MAV_RESULT_IN_PROGRESS, own, comp), own, comp).has_value ());
 }
 
 TEST_CASE ("ack mapping: a refused disarm is rejected", "[command_ack][mapping][TC-MAV-011]")
