@@ -182,3 +182,22 @@ it. Applying it later, when a latch happens to clear, would disarm, or try to,
 an aircraft whose operator was told the DISARM did not happen, with nothing
 waiting to hear the autopilot's answer. An operator who still wants it sends it
 again. Do not make DISARM a standing command like the others.
+
+## An operator DISARM is accepted on the autopilot's heartbeat, not its ack
+
+An ACCEPTED COMMAND_ACK for an operator DISARM does not by itself tell FSS the
+aircraft disarmed. The DISARM is reported accepted once an autopilot heartbeat
+shows `MAV_MODE_FLAG_SAFETY_ARMED` clear; a refusing ack settles it rejected at
+once; otherwise the reply window ends it rejected (no reply).
+
+The ack alone is not trustworthy enough for that claim. MAVLink acks carry no
+request id, and ArduPilot before about 4.1 leaves their target 0, so through
+MAVProxy another ground station's accepted ARM/DISARM ack can look like ours.
+An ack can also be lost, leaving an aircraft that did disarm reported as still
+armed. The heartbeat is the aircraft's actual state, and arrives about once a
+second, well inside the 3 s window. A refusal can still be misattributed in
+the same way, but that errs safe: the operator is told the DISARM did not
+happen and sends it again.
+
+What this does not cover: a disarm that takes effect only after the window
+closes is not reported, so the FMU's state can lag until the next command.

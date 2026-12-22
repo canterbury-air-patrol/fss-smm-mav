@@ -20,6 +20,10 @@
  * or component's ARM/DISARM ack, arriving while ours is outstanding, can
  * settle it.
  *
+ * Because of that last gap, and because an ack can be lost, the caller takes
+ * only refused as an answer; accepted is confirmed by the autopilot's heartbeat
+ * showing it disarmed (mav_connection's HEARTBEAT handling).
+ *
  * MAV_RESULT_IN_PROGRESS is not an answer yet. Every other result except
  * MAV_RESULT_ACCEPTED means the autopilot did not disarm -- for an unforced
  * disarm in flight, ArduPilot answers MAV_RESULT_FAILED. To a disarm when

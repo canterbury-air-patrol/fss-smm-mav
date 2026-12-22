@@ -1,11 +1,12 @@
 #pragma once
 #include <cstdint>
 
-/* How long (milliseconds) an operator DISARM waits for the autopilot's
- * COMMAND_ACK before it is reported unanswered. Not a config option: ArduPilot
- * answers a disarm at once, so this only bounds how long the operator waits to
- * hear that no answer came. The heartbeat loop checks it about once a second,
- * later if its own send is held up by a slow link. */
+/* How long (milliseconds) an operator DISARM waits for its answer -- a refusing
+ * COMMAND_ACK, or an autopilot heartbeat showing it disarmed -- before it is
+ * reported unanswered. Not a config option: ArduPilot answers a disarm at once
+ * and heartbeats about once a second, so this only bounds how long the operator
+ * waits to hear that no answer came. The heartbeat loop checks it about once a
+ * second, later if its own send is held up by a slow link. */
 inline constexpr uint32_t default_disarm_reply_timeout_ms = 3000;
 
 /* Airframe / tuning parameters for the MAV connection, grouped into one struct so

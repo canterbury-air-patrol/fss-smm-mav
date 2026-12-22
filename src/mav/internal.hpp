@@ -250,16 +250,21 @@ class mav_connection
      * the link is back, so what the flag buys is visibility of the gap, not
      * the recovery. */
     bool goto_ack_pending{ false };
-    /* True from an operator DISARM being sent (requestDisarm()) until the
-     * autopilot's COMMAND_ACK for it arrives or disarm_reply_deadline_ms
-     * passes, whichever is first; that settles it, once, through
-     * disarm_result_cb. Set before the disarm is transmitted, so a reply that
-     * beats the send's return still finds it. The deadline is no_disarm_deadline
-     * until the send returns, so a send held up behind send_lock cannot time
-     * out before the autopilot has had the request. */
+    /* True from an operator DISARM being sent (requestDisarm()) until an
+     * autopilot HEARTBEAT shows it disarmed (accepted), a COMMAND_ACK refuses
+     * it, or disarm_reply_deadline_ms passes (no_reply), whichever is first;
+     * that settles it, once, through disarm_result_cb. Set before the disarm is
+     * transmitted, so a reply that beats the send's return still finds it. The
+     * deadline is no_disarm_deadline until the send returns, so a send held up
+     * behind send_lock cannot time out before the autopilot has had the
+     * request. */
     bool disarm_reply_pending{ false };
     uint64_t disarm_reply_deadline_ms{ 0 };
     static constexpr uint64_t no_disarm_deadline = UINT64_MAX;
+    /* The autopilot ACKed the outstanding DISARM ACCEPTED. It does not settle
+     * it (only a disarmed heartbeat does); it only lets the deadline's warning
+     * say that the autopilot accepted but kept reporting armed. */
+    bool disarm_accept_acked{ false };
     /* Id of the latest operator DISARM, reported with its answer. A repeat
      * request takes a new id: the autopilot's acks for the two cannot be told
      * apart on the wire, so whichever answer comes first settles the newer
@@ -326,8 +331,9 @@ class mav_connection
     auto sendUnforcedDisarm () -> bool;
     /* Settle an outstanding operator DISARM with `result` and report it, if one
      * is outstanding; otherwise do nothing, so a late or duplicate reply cannot
-     * be reported twice. Called from the recv thread (a COMMAND_ACK), never
-     * with state_lock held. */
+     * be reported twice. Called from the recv thread (a refusing COMMAND_ACK,
+     * or a HEARTBEAT showing the autopilot disarmed), never with state_lock
+     * held. */
     void settleDisarmRequest (DisarmResult result);
     /* Heartbeat-loop check: settle an outstanding DISARM as no_reply once its
      * deadline has passed. The overdue request is claimed under the same lock
@@ -335,6 +341,9 @@ class mav_connection
      * in its place, and nothing is logged for a request a reply settled
      * first. */
     void checkDisarmReplyDeadline (uint64_t now_ms);
+    /* Record an ACCEPTED ack for the outstanding DISARM, for the deadline's
+     * warning; it does not settle it. */
+    void noteDisarmAcceptAcked ();
     /* Hand a settled DISARM's answer to disarm_result_cb. */
     void reportDisarmResult (uint64_t request_id, DisarmResult result);
     auto sendMavLinkMsg (mavlink_message_t *msg) -> bool;

@@ -49,14 +49,20 @@ class IMAV
      * reply. */
     virtual auto disarm () -> bool = 0;
     /* An operator DISARM: send an unforced disarm and report the autopilot's
-     * answer through the disarm-result callback -- accepted or refused from its
-     * COMMAND_ACK, or no_reply if none arrives in time. ArduPilot refuses an
-     * unforced disarm when its own flight detection says it is flying (Copter:
-     * not landed; Plane: is_flying()), which is the point: TERM is the in-flight
-     * motor stop. Unlike disarm(), sending it does not abandon a mission upload
-     * in progress; a refused DISARM must leave the aircraft doing what it was.
-     * Returns the request's id, which the result carries, or nullopt if the
-     * disarm could not be sent, in which case no result follows. */
+     * answer through the disarm-result callback. Accepted once an autopilot
+     * HEARTBEAT shows it disarmed, not on an ACCEPTED ack alone: an ack can be
+     * lost or, from older firmware, unattributable, and the heartbeat is the
+     * aircraft's actual state. Refused from a refusing COMMAND_ACK. Otherwise
+     * no_reply once the reply window passes, even if an ACCEPTED ack came with
+     * no disarmed heartbeat. A disarm that takes effect after the window is not
+     * reported. ArduPilot refuses an unforced disarm when its own flight
+     * detection says it is flying (Copter: not landed; Plane: is_flying()),
+     * which is the point: TERM is the in-flight motor stop. Unlike disarm(),
+     * sending it does not abandon a mission upload in progress; a refused
+     * DISARM must leave the aircraft doing what it was. Returns the request's
+     * id, which the result carries, or nullopt if the disarm could not be sent;
+     * a result may still arrive for an unsent request's id, and the caller,
+     * holding no such id, ignores it. */
     virtual auto requestDisarm () -> std::optional<uint64_t> = 0;
     virtual void registerDisarmResultCB (notify_disarm_result_cb cb) = 0;
     virtual auto terminate () -> bool = 0;
