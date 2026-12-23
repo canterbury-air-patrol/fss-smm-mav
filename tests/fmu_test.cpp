@@ -20,12 +20,14 @@
 #include "mav/mission-plan.hpp"
 #include "mav/mode-resolve.hpp"
 #include "mav/velocity.hpp"
+#include "reconnect-loop.hpp"
 #include "smm/connection-state.hpp"
 #include "smm/search-acquire.hpp"
 #include "smm/search-altitude.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -4434,4 +4436,69 @@ TEST_CASE ("EventDispatcher does not react to valid-fix, under-cap PositionData"
     }
     REQUIRE (f.mav->last_mode == flight_mode_hold);
     REQUIRE (f.fss->report_position_calls == 20);
+}
+
+namespace
+{
+/* Runs run_reconnect_loop() on a fake clock until `run_for` has gone by, with
+ * each retry taking `retry_takes`, and records when each callback ran. */
+struct ReconnectRun
+{
+    std::vector<int64_t> checks{};
+    std::vector<int64_t> retries{};
+
+    ReconnectRun (std::chrono::seconds interval, std::chrono::seconds run_for,
+                  std::chrono::seconds retry_takes = std::chrono::seconds (0))
+    {
+        const std::chrono::steady_clock::time_point start{ std::chrono::hours (1) };
+        auto clock = start;
+        auto elapsed = [&] { return std::chrono::duration_cast<std::chrono::seconds> (clock - start).count (); };
+        run_reconnect_loop (
+            interval, [&] { return clock - start < run_for; }, [&] { return clock; },
+            [&] { this->checks.push_back (elapsed ()); },
+            [&]
+            {
+                this->retries.push_back (elapsed ());
+                clock += retry_takes;
+            },
+            [&] (std::chrono::seconds d) { clock += d; });
+    }
+};
+} // namespace
+
+/* The FSS client library only notices a silent server when it is asked, and the
+ * aircraft has 30 s from the last message to be returning to launch. */
+TEST_CASE ("FSS is checked every second whatever the reconnect interval", "[reconnect]")
+{
+    for (int interval : { 1, 10, 3600 })
+    {
+        ReconnectRun run{ std::chrono::seconds (interval), std::chrono::seconds (30) };
+        for (int64_t second = 0; second < 30; second++)
+        {
+            REQUIRE (std::count (run.checks.begin (), run.checks.end (), second) >= 1);
+        }
+    }
+}
+
+TEST_CASE ("MAV and SMM retries run at once and then every reconnect interval", "[reconnect]")
+{
+    ReconnectRun run{ std::chrono::seconds (10), std::chrono::seconds (25) };
+    REQUIRE (run.retries == std::vector<int64_t>{ 0, 10, 20 });
+}
+
+TEST_CASE ("the reconnect interval is counted from the end of a slow retry", "[reconnect]")
+{
+    /* A blocked MAV dial delays the FSS check only while it lasts: the check
+     * runs again the moment the dial returns, but not once shutdown has been
+     * requested (at 18 s here, during the second dial). */
+    ReconnectRun run{ std::chrono::seconds (10), std::chrono::seconds (18), std::chrono::seconds (5) };
+    REQUIRE (run.retries == std::vector<int64_t>{ 0, 15 });
+    REQUIRE (run.checks == std::vector<int64_t>{ 0, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 });
+}
+
+TEST_CASE ("the reconnect loop does nothing once shutdown has been requested", "[reconnect]")
+{
+    ReconnectRun run{ std::chrono::seconds (10), std::chrono::seconds (0) };
+    REQUIRE (run.checks.empty ());
+    REQUIRE (run.retries.empty ());
 }

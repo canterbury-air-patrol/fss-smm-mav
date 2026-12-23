@@ -14,7 +14,7 @@ comments point back to instead of restating.
 | MAV recv | `mav_connection::connect_to_mav()` | Performs blocking reads and parses inbound MAVLink; invokes the position/battery/reached/autopilot-restart callbacks that enqueue events for the event loop. |
 | MAV heartbeat | `mav_connection` constructor path / `start()` | Sends periodic `HEARTBEAT`s and is the single authority for edge-triggering the MAV comms-up/down callback (`heartbeat_loop()`). |
 | Signal waiter | `App::signal_waiter()` | Blocks in `sigwait()` for SIGINT/SIGTERM, then flips `App::running` and wakes the event loop and reconnector. |
-| FSS reconnector | `App::fss_reconnector()` | Periodically calls `fss->reconnectAll()`, `mav->attemptReconnect()`, and `smm->retryPendingSearch()`. Works *then* waits, so the first pass runs immediately: `reconnectAll()` is the only thing in the process that opens an FSS connection, and waiting first held the cold-start dial — and with it the exit from the boot-time comms-loss failsafe — for a full `reconnect_interval_s`. |
+| FSS reconnector | `App::fss_reconnector()` | Calls `fss->reconnectAll()` every second, which is also how a silent FSS server is noticed, and `mav->attemptReconnect()` and `smm->retryPendingSearch()` every `reconnect_interval_s` (`src/reconnect-loop.hpp`). A MAV dial can block it, but only while there is no MAV link to send an RTL over. Works *then* waits, so the first pass runs immediately: `reconnectAll()` is the only thing in the process that opens an FSS connection, and waiting first would delay the cold-start dial, and with it the exit from the boot-time comms-loss failsafe. |
 | SMM worker | `SMM` constructor / `workerLoop()` | Runs all blocking `smm_asset_*` HTTP I/O (connect, position report, search acquire/accept) off the event loop. |
 | FSS send worker | `FSS` constructor / `workerLoop()` | Keeps FSS `send()`s off the event loop, so a hung FSS peer cannot stall queued commands. Since the `fss-client-ssl` 1.3.0 bump the fan-out sends (position/reached/battery, via `sendMsgAll`) are non-blocking in the library, so what this worker still has to absorb is the **command ack** — a per-connection `fss_connection::sendMsg()` that stays blocking, and the path that closes the loop on an operator's rtl/terminate. Dispatch goes through the `sendPosition`/`sendReached`/`sendBattery`/`sendAck` seams, which a test overrides to wedge the worker without a peer (todo/98) — the same shape as SMM's `fetchSearch`/`reportPositionToSmm`. |
 | Log writer | `Logger` constructor / `workerLoop()` | Drains the log queue and does the disk I/O, so a slow or blocking write never stalls the thread that produced the message. Every other thread here is a producer. |
@@ -90,13 +90,11 @@ holding the mutex that cv waits on, then notify.** Several of these flags are
 `std::atomic`, which makes the store itself race-free but does *not* close the
 lost-wakeup window: a waiter can evaluate the predicate as false, then have both
 the store and the notify land before it blocks, and sleep through a shutdown it
-has already been told about. It then wakes only on its own timeout — a full
-`reconnect_interval_s` for the FSS reconnector (10 s by default, configurable to
-3600), one second for the heartbeat loop — or, for `App::run()`'s untimed
-`main_cv.wait`, only when the reconnector eventually posts its parting `Nudge{}`.
-That is what puts SIGTERM-to-exit at the mercy of the reconnect interval and,
-past Docker's 10 s stop grace, at risk of a SIGKILL that skips the log drain and
-the FSS ack flush.
+has already been told about. It then wakes only on its own timeout — one second
+for both the FSS reconnector and the heartbeat loop — or, for `App::run()`'s
+untimed `main_cv.wait`, only when the reconnector eventually posts its parting
+`Nudge{}`. That time comes out of Docker's 10 s stop grace, and running past it
+means a SIGKILL that skips the log drain and the FSS ack flush.
 
 The notify itself does not need the lock and is deliberately left outside the
 critical section, so the woken thread does not immediately block on a mutex the

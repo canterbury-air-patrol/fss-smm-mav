@@ -96,7 +96,7 @@ class fss_client_ssl : public flight_safety_system::client_ssl::fss_client
          * ever reports a *change*: connectionStatusChange() fires from
          * serverAdmitted() (on the false->true admission edge), from
          * serverRequiresReconnect() (a live server dropping), and from
-         * attemptReconnect() only once something has actually connected. A
+         * attemptReconnect() only for a server that has connected. A
          * client whose servers have never come up therefore reports nothing at
          * all — fss_server's constructor does not dial, so every configured
          * server starts in the reconnect list. Without this report the FMU
