@@ -50,7 +50,9 @@ struct FmuConfig
      * battery/sensor noise may want a different debounce. Note the real-world
      * duration this represents scales with battery_stream_interval_ms. */
     int low_battery_latch_count{ 4 };
-    /* Interval between FSS/MAV reconnection attempts, seconds. */
+    /* Interval between MAV reconnection and pending SMM search attempts,
+     * seconds. FSS is checked every fss_check_interval instead
+     * (reconnect-loop.hpp). */
     int reconnect_interval_s{ 10 };
     /* Rate at which the autopilot is asked to stream GLOBAL_POSITION_INT,
      * milliseconds between messages (200ms = 5Hz). Faster airframes (fixed-wing)

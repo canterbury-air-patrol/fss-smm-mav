@@ -36,6 +36,7 @@
 #include "fss/fmu-fss.hpp"
 #include "logger.hpp"
 #include "mav/mav.hpp"
+#include "reconnect-loop.hpp"
 #include "smm/smm-types.hpp"
 #include "smm/smm.hpp"
 
@@ -204,13 +205,11 @@ class App
          * predicate as false, then have both the store and the notify land in the
          * gap before it blocks, and never see either. That costs more than a
          * missed wakeup here — run()'s main_cv.wait has no timeout, and a
-         * reconnector that missed the notify sleeps out a full
-         * reconnect_interval_s (10 s by default, up to 3600) before posting the
-         * Nudge{} that lets run() finish, so SIGTERM-to-exit would be bounded by
-         * the reconnect interval rather than by the work left to do. Docker's
-         * default 10 s stop grace sits right on that edge; being SIGKILLed
-         * instead would skip the log drain and the FSS ack flush that
-         * stopWorker()/~Logger exist to guarantee.
+         * reconnector that missed the notify sleeps out its fss_check_interval
+         * before posting the Nudge{} that lets run() finish, eating into Docker's
+         * default 10 s stop grace; being SIGKILLed at the end of it would skip the
+         * log drain and the FSS ack flush that stopWorker()/~Logger exist to
+         * guarantee.
          *
          * The two regions are kept separate, not merged into one scoped_lock over
          * both mutexes, to preserve the "no function ever holds two of these locks
@@ -235,39 +234,43 @@ class App
     {
         /* Work, then wait — deliberately in that order. FSS::reconnectAll() is the
          * only thing in the process that opens an FSS connection (fss_server's
-         * constructor does not dial; see src/fss/internal.hpp), so waiting first
-         * put the very first dial at T + reconnect_interval_s, and first
-         * admission — a recovered server is promoted on the pass *after* the one
-         * that dialled it — at T + 2x that. The FMU boots into the comms-loss
-         * failsafe by design, so on an FMU restarted mid-flight that was 10-20s
-         * of failsafe RTL on defaults with a healthy network and a reachable
-         * server: an artifact of loop ordering, not a protective delay. All three
-         * calls below carry their own backoff, so the outer sleep is not what
-         * rate-limits them either.
+         * constructor does not dial; see src/fss/internal.hpp), and the FMU boots
+         * into the comms-loss failsafe by design, so waiting first would only
+         * hold an FMU restarted mid-flight in that failsafe for longer. The
+         * MAV and SMM calls below, and FSS dials that fail, carry their own
+         * backoff, so running at once does not hammer an unreachable peer.
          *
-         * mav->attemptReconnect() therefore now runs a moment after
-         * mav->start()'s own dial. That is a no-op after a *successful* start
-         * (it only dials when fd == -1); after a failed one it is
-         * connect_to_mav()'s last_tried stamp that holds it off, which is why
-         * that stamp lives in the dial rather than in attemptReconnect(). */
-        while (running.load ())
-        {
-            fss->reconnectAll ();
-            mav->attemptReconnect ();
-            /* Drive a timer-based retry of a pending search acquisition so it is
-             * not starved when MAV position reports stop. Done after the reconnect
-             * attempts above so a slow SMM call cannot delay them within a cycle;
-             * the search_retry_ts backoff makes this a cheap no-op when a retry is
-             * not yet due. */
-            smm->retryPendingSearch ();
-            /* wait_for() evaluates the predicate before it blocks, so a shutdown
-             * that landed during the work above is seen here and the loop
-             * condition then ends it — no pass is spent asleep after the flag is
-             * set, and the parting Nudge{} below still reaches run(). */
-            std::unique_lock<std::mutex> lk (reconnect_lock);
-            reconnect_cv.wait_for (lk, std::chrono::seconds (reconnect_interval_s),
-                                   [this] { return !running.load (); });
-        }
+         * reconnectAll() is also what notices that FSS has gone silent, so it runs
+         * every fss_check_interval; the MAV and SMM retries keep to
+         * reconnect_interval_s. A MAV dial can block this thread and so delay the
+         * FSS check, but only while there is no MAV link to send an RTL over.
+         *
+         * The first mav->attemptReconnect() runs a moment after mav->start()'s own
+         * dial. That is a no-op after a *successful* start (it only dials when
+         * fd == -1); after a failed one it is connect_to_mav()'s last_tried stamp
+         * that holds it off, which is why that stamp lives in the dial rather than
+         * in attemptReconnect(). */
+        run_reconnect_loop (
+            std::chrono::seconds (reconnect_interval_s), [this] { return running.load (); },
+            [] { return std::chrono::steady_clock::now (); }, [this] { fss->reconnectAll (); },
+            [this]
+            {
+                mav->attemptReconnect ();
+                /* Drive a timer-based retry of a pending search acquisition so it
+                 * is not starved when MAV position reports stop. The
+                 * search_retry_ts backoff makes this a cheap no-op when a retry
+                 * is not yet due. */
+                smm->retryPendingSearch ();
+            },
+            [this] (std::chrono::seconds interval)
+            {
+                /* wait_for() evaluates the predicate before it blocks, so a
+                 * shutdown that landed during the work above is seen here and the
+                 * loop then ends — no pass is spent asleep after the flag is set,
+                 * and the parting Nudge{} below still reaches run(). */
+                std::unique_lock<std::mutex> lk (reconnect_lock);
+                reconnect_cv.wait_for (lk, interval, [this] { return !running.load (); });
+            });
         enqueue_event (std::make_shared<event> (Nudge{}));
     }
 

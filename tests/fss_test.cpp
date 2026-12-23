@@ -368,7 +368,7 @@ TEST_CASE ("~FSS drains queued tasks, and a queued ack fires without a usable cl
  * library cannot arm it: connectionStatusChange() fires only on a *change* --
  * from serverAdmitted() (the false->true admission edge), from
  * serverRequiresReconnect() (a live server dropping), and from
- * attemptReconnect() only once something has connected. fss_server's
+ * attemptReconnect() only for a server that has connected. fss_server's
  * constructor does not dial, so a client that has never reached a server
  * reports nothing at all, and the FMU would sit believing FSS was healthy for
  * as long as FSS stayed unreachable. registerCommsStatusCB() closes that by

@@ -18,9 +18,8 @@ consequences worth knowing:
   that is inert; in the air (an FMU restarted mid-flight) it is the intended
   behaviour. The command is replayed if the MAV link was still down when it was
   first sent. The reconnector dials on its first pass rather than after a
-  `reconnect_interval_s` sleep, so leaving the failsafe again is bounded by the
-  network and by the promote-on-the-next-pass behaviour below, not by the
-  configured interval.
+  sleep, so leaving the failsafe again is bounded by the network and by the
+  promote-on-the-next-pass behaviour below, not by `reconnect_interval_s`.
 - Until FSS reports comms okay, every FSS command resolves as *superseded* by
   the failsafe. Commands are still retained, and apply as soon as a server
   admits the FMU.
@@ -57,7 +56,7 @@ brought, not merely built with them:
   longer delays MAV reconnection or the SMM pending-search retry that share the
   reconnector's loop. One consequence to know: a server becomes live on the
   *pass after* the one that dialled it, so bringing a recovered server back
-  takes up to one extra `reconnect_interval_s`.
+  takes up to one extra pass, and FSS passes run every second.
 - Connection status counts the servers that have **admitted** this client, not
   the ones it has merely connected to. An FSS server refuses a client while its
   own database fail-safe is degraded, and does so after the TLS handshake — so
@@ -211,7 +210,7 @@ absent entirely):
 |---|---|---|
 | `mav_address` | `127.0.0.1` | Host/IP of the MAVLink autopilot endpoint the FMU connects to (e.g. a mavproxy/SITL TCP endpoint). A host name that resolves to several addresses (both IPv4 and IPv6 are accepted) is dialled address by address until one connects, so a stale or unroutable record ahead of a working one is not a permanent failure; each attempt is bounded by `mav_connect_timeout_s`. Unlike the other keys (which warn and fall back to their default), a present-but-invalid value here is **fatal**: an empty/whitespace-only or non-string `mav_address` aborts startup, since silently using the default could connect to the wrong autopilot. Omit the key to use the default. |
 | `mav_port` | `5760` | TCP port of the MAVLink autopilot endpoint. Range 1–65535; a present-but-invalid value is **fatal** (see `mav_address`). |
-| `mav_connect_timeout_s` | `5` | Upper bound (seconds) on **each** MAV TCP connect attempt. A black-holed or unreachable autopilot endpoint cannot stall startup or a reconnect attempt beyond this. Where `mav_address` resolves to several addresses they are tried in turn, each with this bound of its own rather than sharing one — otherwise a working-but-slow endpoint would be abandoned sooner the more addresses the name happens to answer with. The reconnect interval bounds the total. Range 1–30. |
+| `mav_connect_timeout_s` | `5` | Upper bound (seconds) on **each** MAV TCP connect attempt. A black-holed or unreachable autopilot endpoint cannot stall startup or a reconnect attempt beyond this. Where `mav_address` resolves to several addresses they are tried in turn, each with this bound of its own rather than sharing one — otherwise a working-but-slow endpoint would be abandoned sooner the more addresses the name happens to answer with. So the total grows with the number of addresses. Range 1–30. |
 | `mav_send_timeout_s` | `2` | Upper bound (seconds) on a blocking MAV send (`SO_SNDTIMEO` and, where available, `TCP_USER_TIMEOUT`). A peer that stops reading, or a network path that silently disappears, cannot pin a sender — including the event-loop thread issuing a safety command — beyond this. Kept tighter than `mav_connect_timeout_s`: unlike a slow connect, a blocked send runs on/behind the live event loop and directly extends comms-failure detection latency. Range 1–10. |
 | `altitude_cap_m` | `122` | Regulatory ceiling for the derived search altitude, in metres AGL. |
 | `altitude_cap_ft` | – | The same ceiling expressed in feet; converted to metres internally. If both `_m` and `_ft` are given, `_ft` wins. |
@@ -223,7 +222,7 @@ absent entirely):
 | `camera_fov_deg` | `90.0` | Camera total cross-track (across-flight) field of view, in degrees. The flight altitude for a search is derived from its sweep width as `altitude = sweep_width / (2 * tan(fov / 2))`, then clamped to the [floor, cap] range. Must be in the open range (0, 180). |
 | `lowbat_threshold` | `20` | Battery percentage below which a low-battery RTL is triggered. Range 0–100. The trigger is debounced: the RTL latch only engages after `low_battery_latch_count` *consecutive* readings below the threshold, so a single noisy/spurious sample cannot ground the mission. **This is a deliberate, one-way fail-safe policy, not a defect**: once latched, the RTL is held until the FMU is restarted — a later higher reading, however many, does not release it. A stuck-low or noisy single battery sensor can therefore ground the mission for the rest of the flight with no operator override; that is the intended conservative behaviour (a real low battery must never be waved off by an optimistic post-sag reading), so treat a nuisance latch as an airframe/sensor tuning problem (`lowbat_threshold`, `low_battery_latch_count`, `battery_stream_interval_ms`) rather than something to bypass in flight. |
 | `low_battery_latch_count` | `4` | Number of consecutive sub-threshold `BATTERY_STATUS` readings required to engage the low-battery RTL latch (see `lowbat_threshold`). Range 1–100. Its real-world duration is `low_battery_latch_count * battery_stream_interval_ms`, so raising the battery stream rate silently shortens the debounce window unless this is raised to compensate. |
-| `reconnect_interval_s` | `10` | Seconds between FSS/MAV reconnection attempts. Range 1–3600. |
+| `reconnect_interval_s` | `10` | Seconds between MAV reconnection attempts, and between retries of a pending SMM search. FSS is not affected: it is always checked every second, so that a silent server is noticed in time, and the client library spaces out redials to a server it cannot connect to. A server that accepts the connection and then drops it is redialled about every second. Range 1–3600. |
 | `position_stream_interval_ms` | `200` | Interval (milliseconds) the autopilot is asked to stream `GLOBAL_POSITION_INT` at (200ms = 5Hz). A fixed-wing may want faster updates than a slow rover. Range 50–60000. |
 | `battery_stream_interval_ms` | `1000` | Interval (milliseconds) the autopilot is asked to stream `BATTERY_STATUS` at. Range 50–60000. |
 | `smm_position_report_interval_ms` | `1000` | Minimum interval (milliseconds) between position reports to the SMM server, throttling them independently of the (faster) MAVLink position stream. Range 100–60000. |

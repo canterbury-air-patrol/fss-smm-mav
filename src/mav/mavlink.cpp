@@ -1474,8 +1474,8 @@ mav_connection::connect_to_mav ()
      * them (README says so too). Dividing one budget across N addresses would
      * make every attempt shorter the more addresses a name happens to answer
      * with, so a working-but-slow endpoint would be abandoned for no reason
-     * relating to it; the reconnector's own interval is what bounds the total
-     * time this call can take.
+     * relating to it. The total time this call can take therefore grows with
+     * the number of addresses.
      *
      * Build the socket in a local descriptor and only publish it once it is fully
      * connected and configured. A send must never observe a half-open fd (one
