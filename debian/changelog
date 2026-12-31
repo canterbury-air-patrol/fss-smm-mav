@@ -1,3 +1,45 @@
+cap-fmu (1.4.0) unstable; urgency=high
+
+  * Requires libfss-client-ssl and libfss-transport >= 1.4.0. Upgrade cap-fmu
+    and the FSS libraries together: those packages accept cap-fmu 1.3.1, but
+    their sonames changed, so 1.3.1 cannot start once they are upgraded.
+  * Return to launch within 30 s of the last FSS message. The FMU now checks
+    for a silent FSS server every second instead of every
+    reconnect_interval_s, and the 1.4.0 library reports comms loss after 25 s
+    of silence instead of 30 s. reconnect_interval_s now applies only to the
+    autopilot link and to retries of a pending search.
+  * An operator DISARM now waits for the autopilot. It was reported as
+    actioned as soon as it was sent, although ArduPilot refuses it in flight
+    and the aircraft kept flying. It is now actioned only once the autopilot's
+    heartbeat shows it disarmed, and rejected if the autopilot refuses or has
+    not disarmed within 3 s. A rejected DISARM leaves the aircraft, and any
+    upload in progress, as they were. Use TERMINATE to stop motors in flight.
+  * A DISARM blocked by a failsafe is no longer applied later, when the
+    failsafe clears.
+  * When two FSS servers hold different commands with the same timestamp, keep
+    the first to arrive. The aircraft used to switch between the two each time
+    either was delivered again.
+  * Dial FSS as soon as the FMU starts instead of after one
+    reconnect_interval_s, so an FMU restarted in flight leaves its startup
+    failsafe sooner.
+  * Try every address that mav_address resolves to, not only the first. A
+    first address that could not be reached used to block the autopilot link
+    permanently. mav_connect_timeout_s applies to each address.
+  * Stop the FSS client's threads before destroying the state they use, which
+    could crash the FMU at shutdown. A server being dialled at that moment is
+    not covered yet; that needs a library change.
+  * Docker: the image now holds only the binary, its scripts and the shared
+    libraries it needs, with no compiler or source tree. It is built on a
+    pinned Debian trixie, and /etc/cap-fmu-manifest lists what is in it. The
+    binary is now /usr/bin/cap-fmu. valgrind is included only when built with
+    --build-arg INCLUDE_VALGRIND=yes.
+  * Docker: images are published only after the tests pass on that commit.
+  * README: after a terminate or disarm, send another command, such as
+    continue, before powering the aircraft off. Otherwise FSS sends the old
+    command again at the next power-on. This is not new in this release.
+
+ -- Scott Parlane <sjp@canterburyairpatrol.org>  Fri, 01 Jan 2027 01:04:10 +1300
+
 cap-fmu (1.3.1) unstable; urgency=high
 
   * Fix a mid-flight SIGSEGV on the search-upload path. loadSearch() commanded
