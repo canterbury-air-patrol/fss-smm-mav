@@ -168,6 +168,13 @@ raced the vptr rewrite in `~fss_client` — and resolved it by giving the worker
 its own snapshot rather than by timing the teardown (see that repo's
 `docs/decisions/66-67-client-outbound-fanout.md`).
 
+`fss_client_ssl` is itself such a subclass, and the library's receive threads
+call into it. `~fss_client` joins them, but only after `command_group` and the
+callbacks have been destroyed, so `~fss_client_ssl` calls `disconnect()` first.
+That covers every server in the library's live list. In library versions whose
+`fss_client::disconnect()` skips servers waiting to reconnect, a server whose
+dial is in progress at that moment is still joined too late.
+
 ## Single-event-loop-thread invariant
 
 Every state-mutating `FMUStateMachine` method (`FSSNewCommand`,
