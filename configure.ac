@@ -22,9 +22,14 @@ PKG_INSTALLDIR
 
 # Check for required pkg-config
 #
-# The flight-safety-system floor is 1.3.0: the release that broke ABI (all four
-# sonames to 4:0:0) by giving each server its own outbound worker. This source
-# is written against that release's semantics, not merely built with it ---
+# The flight-safety-system floor is 1.4.0. It reports comms loss after 25 s of
+# silence, where 1.3.0 waits 30 s: the aircraft must be returning to launch
+# within 30 s of the last FSS message, so an older library cannot meet that. It
+# also fixes a shutdown hang when a server is stopped while being dialled. It
+# breaks ABI again (all four sonames to 5:0:0).
+#
+# 1.3.0 was the previous floor, for giving each server its own outbound worker.
+# This source is written against that release's semantics too ---
 # sendMsgAll() and attemptReconnect() are both non-blocking there, and
 # connection status counts servers that have *admitted* the client rather than
 # ones it has merely connected to. Building against 1.2.x would silently
@@ -48,8 +53,8 @@ PKG_INSTALLDIR
 # had already sailed past. Changing the shape of these calls (not the versions
 # -- the shape) means checking that script still parses them; it fails the build
 # loudly rather than silently constraining nothing.
-PKG_CHECK_MODULES([FSS_CLIENT_SSL], [fss-client-ssl >= 1.3.0])
-PKG_CHECK_MODULES([FSS_TRANSPORT], [fss-transport >= 1.3.0])
+PKG_CHECK_MODULES([FSS_CLIENT_SSL], [fss-client-ssl >= 1.4.0])
+PKG_CHECK_MODULES([FSS_TRANSPORT], [fss-transport >= 1.4.0])
 PKG_CHECK_MODULES([SMM_ASSET], [smm-asset >= 1.1.0])
 PKG_CHECK_MODULES([JSONCPP], [jsoncpp])
 

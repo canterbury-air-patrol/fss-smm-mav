@@ -11,7 +11,7 @@
 #
 # The bounds are *derived from configure.ac*, not written here. That is the
 # whole point of the script: the fss-client-ssl floor is a semantic requirement
-# (see configure.ac's comment on the 1.3.0 break), and until this existed it was
+# (see configure.ac's comment on it), and until this existed it was
 # enforced only where the source was compiled. `apt install -y
 # libfss-client-ssl` reaches apt.canterburyairpatrol.org, which is a rolling
 # repository publishing exactly one version of each package, so the image build

@@ -14,24 +14,24 @@ Maintainer: Scott Parlane <sjp@canterburyairpatrol.org>
 # could be built without bookworm-backports enabled and pinned -- and the
 # fallback that avoids that is the whole reason the compat header exists.
 Build-Depends: debhelper (>= 10), autotools-dev, pkg-config,
- libfss-client-ssl (>= 1.3.0),
+ libfss-client-ssl (>= 1.4.0),
+ libfss-transport (>= 1.4.0),
  libsmm-asset-dev (>= 1.1.0), libjsoncpp-dev,
  catch2
 Standards-Version: 4.1.3
 
 Package: cap-fmu
 Architecture: any
-# ${shlibs:Depends} is what actually protects against an ABI mismatch, whatever
-# configure.ac's version bounds guard at build time: dh_shlibdeps reads the
-# sonames the binary really links against and emits dependencies on those, so a
-# rebuild against a new flight-safety-system ABI produces a package that refuses
-# to install next to the old runtime instead of one that installs and then
-# misbehaves in flight. The hand-written floors below were doing that job badly:
-# libsmmasset0 (>= 1.0.0) sat a minor version under the smm-asset >= 1.1.0 the
-# build actually requires, and nothing constrained fss-transport at all.
-# The 1.3.0 floor is the semantic requirement, not just an ABI one -- see
-# configure.ac.
+# The floors are the semantic requirement; see configure.ac.
+#
+# Nothing here guards against a *newer* library with a different ABI. The FSS
+# packages keep their names when their sonames change, so ${shlibs:Depends}
+# yields only a package name or a minimum version, which the new package still
+# satisfies. cap-fmu 1.3.1, for example, stays installed beside FSS 1.4.0 but
+# cannot start, because libfss-client-ssl.so.4 is gone. So rebuild and release
+# cap-fmu with every FSS soname change, and upgrade the two together.
 Depends: ${shlibs:Depends}, ${misc:Depends},
- libfss-client-ssl (>= 1.3.0),
+ libfss-client-ssl (>= 1.4.0),
+ libfss-transport (>= 1.4.0),
  libsmmasset0 (>= 1.1.0)
 Description: Canterbury Air Patrol Flight Management Unit
