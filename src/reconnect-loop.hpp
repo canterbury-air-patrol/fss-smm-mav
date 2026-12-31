@@ -5,9 +5,8 @@
 /* How often the FSS client library is asked to look for a silent or lost
  * server. The library notices silence only when it is asked, and the aircraft
  * must be returning to launch within 30 s of the last FSS message, so this is
- * fixed rather than following reconnect_interval_s. The library backs off dials
- * that fail, but a server that accepts the connection and then drops it is
- * redialled on every check. */
+ * fixed rather than following reconnect_interval_s. The library spaces out its
+ * own dials, so checking this often does not mean dialling this often. */
 constexpr std::chrono::seconds fss_check_interval{ 1 };
 
 /* Works, then waits, until running() is false: check_fss() on every pass, and

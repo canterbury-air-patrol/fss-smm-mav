@@ -24,6 +24,14 @@ consequences worth knowing:
   the failsafe. Commands are still retained, and apply as soon as a server
   admits the FMU.
 
+**After a terminate or disarm, send the aircraft another command, such as
+`continue`, before powering it off.** An FSS server sends an aircraft its newest
+command each time it connects, however old it is, so otherwise the terminate or
+disarm is delivered again at the next power-on. With several FSS servers, check
+that the new command reached all of them. If the aircraft is already off, make it
+safe on the ground, power it on, send `continue` once it is connected, then
+restart the FMU, because a terminate latches until it restarts.
+
 Once FSS comms are established, an asset with no command set in FSS searches, the
 same as one commanded `continue` — "no command received yet" and `continue` map
 to the same state. The FSS server dispatches the asset's current command at
@@ -146,7 +154,8 @@ the connection out. Defaults to 30000 (30s, the flight-safety-system
 library default) if omitted. A wedged FSS send only blocks the dedicated FSS
 worker thread, not the event loop (see the `fmu` block's `mav_send_timeout_s`
 for the equivalent MAV-side bound), but a tighter value here still recovers
-a dead-peer send sooner.
+a dead-peer send sooner. Do not use 0 to mean "never": on Linux 6.15 or later the
+kernel then gives up after about 15 s, sooner than the default.
 
 `clock_offset_ms` is likewise optional and top-level, also read directly by
 the FSS client library: a signed millisecond offset applied to every
@@ -228,7 +237,7 @@ absent entirely):
 | `camera_fov_deg` | `90.0` | Camera total cross-track (across-flight) field of view, in degrees. The flight altitude for a search is derived from its sweep width as `altitude = sweep_width / (2 * tan(fov / 2))`, then clamped to the [floor, cap] range. Must be in the open range (0, 180). |
 | `lowbat_threshold` | `20` | Battery percentage below which a low-battery RTL is triggered. Range 0–100. The trigger is debounced: the RTL latch only engages after `low_battery_latch_count` *consecutive* readings below the threshold, so a single noisy/spurious sample cannot ground the mission. **This is a deliberate, one-way fail-safe policy, not a defect**: once latched, the RTL is held until the FMU is restarted — a later higher reading, however many, does not release it. A stuck-low or noisy single battery sensor can therefore ground the mission for the rest of the flight with no operator override; that is the intended conservative behaviour (a real low battery must never be waved off by an optimistic post-sag reading), so treat a nuisance latch as an airframe/sensor tuning problem (`lowbat_threshold`, `low_battery_latch_count`, `battery_stream_interval_ms`) rather than something to bypass in flight. |
 | `low_battery_latch_count` | `4` | Number of consecutive sub-threshold `BATTERY_STATUS` readings required to engage the low-battery RTL latch (see `lowbat_threshold`). Range 1–100. Its real-world duration is `low_battery_latch_count * battery_stream_interval_ms`, so raising the battery stream rate silently shortens the debounce window unless this is raised to compensate. |
-| `reconnect_interval_s` | `10` | Seconds between MAV reconnection attempts, and between retries of a pending SMM search. FSS is not affected: it is always checked every second, so that a silent server is noticed in time, and the client library spaces out redials to a server it cannot connect to. A server that accepts the connection and then drops it is redialled about every second. Range 1–3600. |
+| `reconnect_interval_s` | `10` | Seconds between MAV reconnection attempts, and between retries of a pending SMM search. FSS is not affected: it is always checked every second, so that a silent server is noticed in time, and the client library spaces out redials to a server it cannot connect to. A server that accepts the connection but drops it before admitting the FMU is redialled with a growing delay, up to about 10 s; losing a server that had admitted the FMU is followed by an immediate redial. Range 1–3600. |
 | `position_stream_interval_ms` | `200` | Interval (milliseconds) the autopilot is asked to stream `GLOBAL_POSITION_INT` at (200ms = 5Hz). A fixed-wing may want faster updates than a slow rover. Range 50–60000. |
 | `battery_stream_interval_ms` | `1000` | Interval (milliseconds) the autopilot is asked to stream `BATTERY_STATUS` at. Range 50–60000. |
 | `smm_position_report_interval_ms` | `1000` | Minimum interval (milliseconds) between position reports to the SMM server, throttling them independently of the (faster) MAVLink position stream. Range 100–60000. |
