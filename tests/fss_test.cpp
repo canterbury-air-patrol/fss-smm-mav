@@ -1,6 +1,7 @@
 #include "catch2-compat.hpp"
 
 #include "fss/fmu-fss.hpp"
+#include "fss/internal.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -12,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <sys/socket.h>
 #include <thread>
 #include <variant>
 #include <vector>
@@ -458,4 +460,78 @@ TEST_CASE ("with no clock offset configured the position report carries the real
 
     REQUIRE (stamped >= before);
     REQUIRE (stamped <= after);
+}
+
+namespace
+{
+namespace fss_transport = flight_safety_system::transport;
+namespace fss_client_lib = flight_safety_system::client_ssl;
+
+/* A server that is already connected, over a plain socket: no dial, no TLS. */
+class ConnectedServer : public fss_client_lib::fss_server
+{
+  public:
+    ConnectedServer (fss_client_lib::fss_client *t_client, const std::shared_ptr<fss_transport::fss_connection> &t_conn)
+        : fss_server (t_client, "fss.example.org", uint16_t{ 20202 }, "", "", "")
+    {
+        this->setConnection (t_conn);
+    }
+    ConnectedServer (ConnectedServer &) = delete;
+    ConnectedServer (ConnectedServer &&) = delete;
+    auto operator= (ConnectedServer &) -> ConnectedServer & = delete;
+    auto operator= (ConnectedServer &&) -> ConnectedServer & = delete;
+    ~ConnectedServer () override { this->disconnect (); }
+};
+
+class ServerListClient : public fss_client_ssl
+{
+  public:
+    using fss_client_ssl::fss_client_ssl;
+    void
+    add (const std::shared_ptr<fss_client_lib::fss_server> &server)
+    {
+        this->addServer (server);
+    }
+};
+} // namespace
+
+/* A command can be in progress on a receive thread when the FMU shuts down. The
+ * client must wait for it before destroying the state it is using. The SMM
+ * settings callback stands in for that state: it holds the only reference to a
+ * token, so the token expiring means the members have been destroyed. */
+TEST_CASE ("destroying the FSS client waits for a command in progress", "[fss]")
+{
+    int fds[2] = { -1, -1 };
+    REQUIRE (socketpair (AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    auto conn = fss_transport::fss_connection::create (fds[0]);
+    auto peer = fss_transport::fss_connection::create (fds[1]);
+
+    std::atomic<bool> command_entered{ false };
+    std::atomic<bool> command_finished{ false };
+    std::atomic<bool> state_destroyed{ false };
+
+    auto client = std::make_unique<ServerListClient> (no_config);
+    auto token = std::make_shared<int> (0);
+    std::weak_ptr<int> state = token;
+    client->registerSMMSettingsCB ([token] (const SMMSettings &) {});
+    token.reset ();
+    client->registerCommandCB (
+        [&] (FSSCommand, const FSSCommandTarget &, const fss_command_ack_responder &)
+        {
+            command_entered = true;
+            state_destroyed = waitFor ([&state] { return state.expired (); }, std::chrono::milliseconds (500));
+            command_finished = true;
+        });
+
+    auto server = std::make_shared<ConnectedServer> (client.get (), conn);
+    client->add (server);
+    conn->setHandler (server.get ());
+    REQUIRE (peer->sendMsg (std::make_shared<fss_transport::fss_message_asset_command> (
+        fss_transport::asset_command_rtl, uint64_t{ 1000 })));
+    REQUIRE (waitFor ([&command_entered] { return command_entered.load (); }, io_timeout));
+
+    client.reset ();
+
+    REQUIRE (command_finished.load ());
+    REQUIRE_FALSE (state_destroyed.load ());
 }

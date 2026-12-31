@@ -73,6 +73,11 @@ class fss_client_ssl : public flight_safety_system::client_ssl::fss_client
   public:
     explicit fss_client_ssl (const char *t_config_file)
         : flight_safety_system::client_ssl::fss_client (t_config_file) {};
+    /* Stop the library's threads while the callbacks and command_group they use
+     * still exist: ~fss_client joins them too, but only after this class's
+     * members are gone. Qualified because a virtual call from a destructor
+     * never reaches a subclass anyway. */
+    ~fss_client_ssl () override { this->flight_safety_system::client_ssl::fss_client::disconnect (); }
     fss_client_ssl (fss_client_ssl &) = delete;
     fss_client_ssl (fss_client_ssl &&) = delete;
     auto operator= (fss_client_ssl &) -> fss_client_ssl & = delete;
