@@ -38,16 +38,20 @@ You will need to build these and install them somewhere they can be found with p
 
 | Package | Supported versions |
 |---|---|
-| `fss-client-ssl` | `>= 1.3.0` |
-| `fss-transport` | `>= 1.3.0` |
+| `fss-client-ssl` | `>= 1.4.0` |
+| `fss-transport` | `>= 1.4.0` |
 | `smm-asset` | `>= 1.1.0` |
 | `jsoncpp` | any |
 | `catch2-with-main` (or `catch2`) | `>= 3.0`, or `catch2` `>= 2.13` (unit tests only) |
 
 The flight-safety-system floor is a **hard requirement, not a preference**, and
-`configure` fails below it. 1.3.0 is the release that gave each FSS server its
-own outbound worker, and this source is written against the semantics that
-brought, not merely built with them:
+`configure` fails below it. 1.4.0 reports comms loss after 25 s without a message
+from any server, where 1.3.0 waits 30 s. The aircraft must be returning to launch
+within 30 s of the last FSS message, so an older library cannot meet that. 1.4.0
+also fixes a shutdown hang when a server is stopped while being dialled.
+
+This source also relies on what 1.3.0 brought by giving each FSS server its own
+outbound worker:
 
 - `sendMsgAll()` is non-blocking, so one FSS peer that completes TLS and then
   stops reading sheds only its own telemetry instead of stalling the fan-out to
@@ -64,9 +68,11 @@ brought, not merely built with them:
   previous command, and re-enter the failsafe when the drop landed.
 
 Building against 1.2.x would silently reinstate the blocking fan-out and the
-premature comms-okay. This was an explicit `< 1.3` window while that ABI break
-was pending; it is a plain floor again now, and gets a ceiling again when the
-next break is announced.
+premature comms-okay. The floor gets a ceiling as well whenever a further ABI
+break is announced.
+
+1.4.0 changed the library sonames, so an installed `cap-fmu` built against 1.3.0
+cannot start with it. Upgrade `cap-fmu` and the FSS libraries together.
 
 ### Build/Install
 You can build this package from source:
