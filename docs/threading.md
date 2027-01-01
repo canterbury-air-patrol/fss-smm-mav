@@ -171,9 +171,9 @@ its own snapshot rather than by timing the teardown (see that repo's
 `fss_client_ssl` is itself such a subclass, and the library's receive threads
 call into it. `~fss_client` joins them, but only after `command_group` and the
 callbacks have been destroyed, so `~fss_client_ssl` calls `disconnect()` first.
-That covers every server in the library's live list. In library versions whose
-`fss_client::disconnect()` skips servers waiting to reconnect, a server whose
-dial is in progress at that moment is still joined too late.
+From 1.4.1, the library floor in `configure.ac`, that stops every server,
+including one being dialled. A shutdown while servers are being dialled waits for
+each dial in turn, up to about 10 s each.
 
 ## Single-event-loop-thread invariant
 
