@@ -29,6 +29,16 @@ feet_to_metres (double feet) -> double
     return feet * metres_per_foot;
 }
 
+/* The altitude in an FSS position report. The wire field is an unsigned word, but
+ * an aircraft below its altitude datum sends negative feet, which arrive as
+ * their two's complement. Read unsigned, -5 ft is over 1,300,000 km up, and the
+ * autopilot would be told that a nearby aircraft is far above it. */
+inline auto
+fss_altitude_to_metres (uint32_t wire_feet) -> double
+{
+    return feet_to_metres (static_cast<int32_t> (wire_feet));
+}
+
 inline auto
 mav_mm_to_metres (int32_t millimetres) -> double
 {
