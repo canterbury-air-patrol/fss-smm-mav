@@ -1,3 +1,17 @@
+cap-fmu (1.4.1) unstable; urgency=high
+
+  * Read another aircraft's altitude correctly when it is below its altitude
+    datum. -5 ft was passed to the autopilot as about 2,147 km up, so the
+    autopilot would be told that a nearby aircraft is far above it.
+  * Requires libfss-client-ssl and libfss-transport >= 1.4.1, which fixes a
+    crash when the FMU shuts down while an FSS server is being dialled.
+    cap-fmu 1.4.0 fixed this only for servers that were already connected.
+  * Upgrade every FSS server to 1.4.1 before flying. An aircraft whose battery
+    monitor does not measure consumption makes an older server disconnect
+    every client.
+
+ -- Scott Parlane <sjp@canterburyairpatrol.org>  Sat, 02 Jan 2027 00:51:56 +1300
+
 cap-fmu (1.4.0) unstable; urgency=high
 
   * Requires libfss-client-ssl and libfss-transport >= 1.4.0. Upgrade cap-fmu
