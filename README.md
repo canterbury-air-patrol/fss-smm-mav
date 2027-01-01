@@ -46,8 +46,8 @@ You will need to build these and install them somewhere they can be found with p
 
 | Package | Supported versions |
 |---|---|
-| `fss-client-ssl` | `>= 1.4.0` |
-| `fss-transport` | `>= 1.4.0` |
+| `fss-client-ssl` | `>= 1.4.1` |
+| `fss-transport` | `>= 1.4.1` |
 | `smm-asset` | `>= 1.1.0` |
 | `jsoncpp` | any |
 | `catch2-with-main` (or `catch2`) | `>= 3.0`, or `catch2` `>= 2.13` (unit tests only) |
@@ -56,7 +56,8 @@ The flight-safety-system floor is a **hard requirement, not a preference**, and
 `configure` fails below it. 1.4.0 reports comms loss after 25 s without a message
 from any server, where 1.3.0 waits 30 s. The aircraft must be returning to launch
 within 30 s of the last FSS message, so an older library cannot meet that. 1.4.0
-also fixes a shutdown hang when a server is stopped while being dialled.
+also fixes a shutdown hang when a server is stopped while being dialled. 1.4.1
+fixes a crash when the FMU shuts down while a server is being dialled.
 
 This source also relies on what 1.3.0 brought by giving each FSS server its own
 outbound worker:

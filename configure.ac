@@ -22,13 +22,18 @@ PKG_INSTALLDIR
 
 # Check for required pkg-config
 #
-# The flight-safety-system floor is 1.4.0. It reports comms loss after 25 s of
-# silence, where 1.3.0 waits 30 s: the aircraft must be returning to launch
-# within 30 s of the last FSS message, so an older library cannot meet that. It
-# also fixes a shutdown hang when a server is stopped while being dialled. It
-# breaks ABI again (all four sonames to 5:0:0).
+# The flight-safety-system floor is 1.4.1. Its fss_client::disconnect() also
+# stops servers that are still being dialled, which ~fss_client_ssl() relies on:
+# with 1.4.0 such a dial could finish during shutdown and call into a partly
+# destroyed client. 1.4.1 keeps 1.4.0's ABI.
 #
-# 1.3.0 was the previous floor, for giving each server its own outbound worker.
+# 1.4.0 was the previous floor, for reporting comms loss after 25 s of silence,
+# where 1.3.0 waits 30 s: the aircraft must be returning to launch within 30 s
+# of the last FSS message, so an older library cannot meet that. It also fixed a
+# shutdown hang when a server is stopped while being dialled, and broke the ABI
+# (all four sonames to 5:0:0).
+#
+# 1.3.0 was the floor before that, for giving each server its own outbound worker.
 # This source is written against that release's semantics too ---
 # sendMsgAll() and attemptReconnect() are both non-blocking there, and
 # connection status counts servers that have *admitted* the client rather than
@@ -53,8 +58,8 @@ PKG_INSTALLDIR
 # had already sailed past. Changing the shape of these calls (not the versions
 # -- the shape) means checking that script still parses them; it fails the build
 # loudly rather than silently constraining nothing.
-PKG_CHECK_MODULES([FSS_CLIENT_SSL], [fss-client-ssl >= 1.4.0])
-PKG_CHECK_MODULES([FSS_TRANSPORT], [fss-transport >= 1.4.0])
+PKG_CHECK_MODULES([FSS_CLIENT_SSL], [fss-client-ssl >= 1.4.1])
+PKG_CHECK_MODULES([FSS_TRANSPORT], [fss-transport >= 1.4.1])
 PKG_CHECK_MODULES([SMM_ASSET], [smm-asset >= 1.1.0])
 PKG_CHECK_MODULES([JSONCPP], [jsoncpp])
 
