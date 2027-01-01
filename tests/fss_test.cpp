@@ -535,3 +535,28 @@ TEST_CASE ("destroying the FSS client waits for a command in progress", "[fss]")
     REQUIRE (command_finished.load ());
     REQUIRE_FALSE (state_destroyed.load ());
 }
+
+/* Traffic below its altitude datum is sent as negative feet in an unsigned wire
+ * field. It must reach the autopilot as just below the datum, not as an
+ * aircraft far above ours. */
+TEST_CASE ("a received position below the altitude datum keeps its negative altitude", "[fss]")
+{
+    fss_client_ssl client{ no_config };
+    std::vector<double> altitudes_m;
+    client.registerPositionDataCB ([&altitudes_m] (PositionData pd)
+                                   { altitudes_m.push_back (pd.getAltitudeMetres ()); });
+
+    for (const int32_t feet : { -5, 0, 400 })
+    {
+        /* Through the wire encoding, as it would arrive from the server. */
+        fss_transport::fss_message_position_report sent (-43.5, 172.6, static_cast<uint32_t> (feet), 0, 0, 0, 0x1234,
+                                                         "ZK-TST", 1200, 0, 0, 0, 0, uint64_t{ 1000 });
+        client.handlePositionReport (
+            std::make_shared<fss_transport::fss_message_position_report> (uint64_t{ 1 }, sent.getPacked ()));
+    }
+
+    REQUIRE (altitudes_m.size () == 3);
+    REQUIRE (altitudes_m.at (0) == Catch::Approx (-1.524));
+    REQUIRE (altitudes_m.at (1) == Catch::Approx (0.0));
+    REQUIRE (altitudes_m.at (2) == Catch::Approx (121.92));
+}

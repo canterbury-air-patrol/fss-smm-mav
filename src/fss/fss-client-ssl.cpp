@@ -279,7 +279,7 @@ fss_client_ssl::handlePositionReport (
 {
     /* The FSS wire altitude is feet; PositionData carries metres. */
     this->report_position_data (PositionData (
-        msg->getLatitude (), msg->getLongitude (), feet_to_metres (msg->getAltitude ()), msg->getHeading (),
+        msg->getLatitude (), msg->getLongitude (), fss_altitude_to_metres (msg->getAltitude ()), msg->getHeading (),
         msg->getHorzVel (), msg->getVertVel (), msg->getCallSign (), msg->getSquawk (), msg->getICAOAddress (),
         msg->getTimeStamp (), msg->getFlags (), msg->getAltitudeType (), msg->getEmitterType ()));
 }
